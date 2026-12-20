@@ -2632,6 +2632,15 @@ MAC_ONLY = ('{what}, which runs the game\'s own arm64 code on macOS with Metal: 
             'cannot do)').replace('{platform}', sys.platform.capitalize())
 
 
+def oodle_host(repo, work, env, logs, g):
+    """The program that runs the game's own Oodle / LZ5 decoder in tool mode (DM_OODLE_SERVE, DM_OODLE_JOB): on macOS the Mac host built for the profile (dm/host/hle_oodle.c);
+    on Linux (linux/README.md) linux/libexec/oodle-host, which runs the same decoder under Unicorn (linux/emu, from NX2Apple) with the same protocols"""
+    if sys.platform == 'darwin': return build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+    h = repo / 'linux/libexec/oodle-host'
+    if not h.is_file(): raise BuildError(MAC_ONLY.format(what="its files are decoded with the game's own Oodle in the Mac host"))
+    return h
+
+
 def build_mac_host(repo, out, env, logs, g):
     """The Mac host for the profile, built into out: dm/host's per-game host (make gen/<id>/dmhost: one object per source on every core, kept for the next build) copied with its dSYM,
     since make takes no target path with spaces and dm/host/dmhost may be another build's.
@@ -2768,6 +2777,7 @@ def check_glslc_coverage(observed, g):
 
 
 UE_DECODE_SECS = 300   # the longest Oodle decode run: Octopath Traveler 0's 10,596 shaders take about 10 s, the boot up to nnMain included
+UE_DECODE_SECS_EMU = 6 * 3600   # off macOS the decoder runs emulated (linux/libexec/oodle-host): far slower than the Mac host, Hogwarts Legacy's 81,072 shader records among the largest jobs
 
 
 def _ue_file_id(path):
@@ -2892,7 +2902,7 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g, dlc_roms
         if uepak.io_shader_tocs(str(src_romfs)):
             if not host:
                 PROG.set(step='building the Mac host')
-                host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+                host = oodle_host(repo, work, env, logs, g)
             dec = uepak.OodleHost(host, patched, env)
         PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
         try: listing, n = uepak.job(str(src_romfs), str(root_main), str(jd), decode=dec)
@@ -2904,10 +2914,10 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g, dlc_roms
         nonlocal host
         if not host:
             PROG.set(step='building the Mac host')
-            host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+            host = oodle_host(repo, work, env, logs, g)
         PROG.set(step=f'{label}: decoding {n:,} shaders in the Mac host')
         henv = dict(env, DM_ROMFS=str(base_src), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_OODLE_JOB=str(jd / 'oodle.job'))
-        rc = boot_mac(host, patched, henv, rd, log, UE_DECODE_SECS)
+        rc = boot_mac(host, patched, henv, rd, log, UE_DECODE_SECS if sys.platform == 'darwin' else UE_DECODE_SECS_EMU)
         if rc != 0 or not (jd / 'oodle.job.out').exists():
             PROG.end(ok=False)
             PROG.say(f'---- last lines of {log} ----\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=20)).rstrip('\n'))
@@ -5193,7 +5203,7 @@ def _main(args, cleanup):
                 if dlc_src[k][0]:
                     say(f'DLC: {dlc_src[k][1]}')
                     needs_oodle = True
-        oodle = (lambda: {'DM_OODLE_HOST': str(build_mac_host(repo, work / 'tools/dmhost', env, logs, g)), 'DM_OODLE_MODULES': str(patched)}) if needs_oodle else None
+        oodle = (lambda: {'DM_OODLE_HOST': str(oodle_host(repo, work, env, logs, g)), 'DM_OODLE_MODULES': str(patched)}) if needs_oodle else None
         own = bool(provisional or derived)   # the shader tables come from this build's split (the profile's are checked otherwise)
         write_tables = own
         if not own and not g.table('shader_map.tsv').is_file():

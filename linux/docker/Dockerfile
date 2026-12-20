@@ -39,7 +39,7 @@ RUN git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid && m
 # lld answers as the Mach-O linker under the name clang's Darwin driver asks for
 COPY --from=lld /opt/llvm /opt/llvm
 ENV NXN_LD64=/opt/llvm/bin/ld64.lld
-RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir lz4 "capstone>=5,<6" fonttools zbic backports.zstd nsz pyyaml pillow cryptography \
+RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir lz4 "capstone>=5,<6" unicorn==2.1.4 fonttools zbic backports.zstd nsz pyyaml pillow cryptography \
         fastapi "uvicorn[standard]" python-multipart httpx
 COPY . /opt/nxnative
 COPY --from=tools /src/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate /opt/nxnative/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate

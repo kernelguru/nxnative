@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+# The Mac host's Oodle / LZ5 tool mode on Linux: oodle-host <rewritten modules folder>, with DM_OODLE_SERVE=1 or DM_OODLE_JOB=<file>,
+# as the NSP script and shader_split.py start the Mac host (dm/host/hle_oodle.c). The game's own ARM64 decoder runs under Unicorn (linux/emu, from NX2Apple).
+# Workers for a large job: NXN_OODLE_WORKERS, else J, at most 8.
+import os, sys
+from pathlib import Path
+
+EMU = Path(__file__).resolve().parent.parent / 'emu'
+sys.path.insert(0, str(EMU))
+
+if not os.environ.get('NSPB_OODLE_WORKERS'):
+    w = os.environ.get('NXN_OODLE_WORKERS') or os.environ.get('J') or ''
+    if w.isdigit() and int(w) > 0: os.environ['NSPB_OODLE_WORKERS'] = str(min(int(w), 8))
+if not (os.environ.get('DM_OODLE_SERVE') or os.environ.get('DM_OODLE_JOB')):
+    sys.exit('oodle-host: only the decoder tool mode runs on Linux (DM_OODLE_SERVE=1 or DM_OODLE_JOB=<file>); booting the game needs a Mac with Apple silicon')
+try: import unicorn  # noqa: F401
+except ImportError: sys.exit('oodle-host: the unicorn package is missing (pip install unicorn==2.1.4)')
+import oodle_emu
+sys.exit(oodle_emu.main(sys.argv[1:]))

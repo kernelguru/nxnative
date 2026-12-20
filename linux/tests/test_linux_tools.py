@@ -110,6 +110,17 @@ class Toolchain(unittest.TestCase):
         self.assertEqual(st.get('CONFIGURATION_BUILD_DIR'), '/dd/Build/Products/Release-iphoneos')
         self.assertEqual(st.list('OTHER_LDFLAGS'), ['-framework', 'Metal', '-Wl,-segprot,__DM0W,rw,rw'])
         self.assertEqual(st.expand('$(MARKETING_VERSION)'), '1.2.3')
+        self.assertIn('Photos.framework', desc.get('sdkDependencies') or [])   # project.yml's dependencies: - sdk: (linked by xcodebuild)
+        r = run(['plutil', '-replace', 'DMChain', '-string', 'b-1', '--', proj / 'Gen/Info.plist'], env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = run(['plutil', '-replace', 'MetalCaptureEnabled', '-bool', 'true', '--', proj / 'Gen/Info.plist'], env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(proj / 'Gen/Info.plist', 'rb') as f: info = plistlib.load(f)
+        self.assertEqual((info['DMChain'], info['MetalCaptureEnabled'], info['DMCommit']), ('b-1', True, 'abc123'))
+        r = run(['plutil', '-extract', 'DMChain', 'raw', '-o', '-', proj / 'Gen/Info.plist'], env)
+        self.assertEqual(r.stdout.strip(), 'b-1')
+        r = run(['plutil', '-convert', 'json', '-o', '-', proj / 'Gen/Info.plist'], env)
+        self.assertEqual(json.loads(r.stdout)['DMChain'], 'b-1')
 
     def test_dtxcode(self):
         import importlib.machinery, importlib.util
@@ -297,6 +308,37 @@ class Xip(unittest.TestCase):
         self.assertTrue(any('no entry that carries' in p for p in problems), problems)
         (self.tmp / 'out/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIKit.h').unlink()
         self.assertTrue(any('UIKit.h' in p for p in setup.validate_xcode(self.tmp / 'out')))
+
+
+class Oodle(unittest.TestCase):
+    """The Oodle tool mode on Linux: linux/libexec/oodle-host with NX2Apple's emulator (linux/emu)"""
+    def test_nsp_script_routes_to_emulator(self):
+        sys.path.insert(0, str(REPO / 'scripts'))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+        nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
+        if sys.platform != 'darwin':
+            self.assertEqual(nsp.oodle_host(REPO, Path('/nonexistent'), {}, Path('/nonexistent'), None), REPO / 'linux/libexec/oodle-host')
+
+    def test_host_refuses_a_boot(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('DM_OODLE')}
+        r = subprocess.run([sys.executable, LINUX / 'libexec/oodle-host', '/nonexistent'], env=env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0); self.assertIn('tool mode', r.stderr)
+
+    def test_emulator_imports(self):
+        sys.path.insert(0, str(LINUX / 'emu'))
+        import oodle_emu
+        self.assertTrue(callable(oodle_emu.main))
+
+    def test_unicorn_runs_arm64(self):
+        try: import unicorn
+        except ImportError: self.skipTest('unicorn is not installed (the image has it)')
+        from unicorn.arm64_const import UC_ARM64_REG_X0
+        uc = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
+        uc.mem_map(0x10000, 0x1000)
+        uc.mem_write(0x10000, struct.pack('<II', 0xD2800540, 0xD65F03C0))   # mov x0, #42; ret
+        uc.emu_start(0x10000, 0x10004)
+        self.assertEqual(uc.reg_read(UC_ARM64_REG_X0), 42)
 
 
 if __name__ == '__main__':
