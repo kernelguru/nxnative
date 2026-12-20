@@ -12,9 +12,9 @@ WORK=${WORK:-$(mktemp -d -t nxn_tools.XXXXXX)}
 mkdir -p "$WORK"
 case $(uname -m) in x86_64 | amd64) RID=linux-x64 ;; aarch64 | arm64) RID=linux-arm64 ;; *) echo "[RED] unsupported machine $(uname -m)" >&2; exit 1 ;; esac
 
-dotnet_tool() {   # <name> <csproj> <output>
+dotnet_tool() {   # <name> <csproj> <output> [-p:property]
     command -v dotnet > /dev/null || { echo '[RED] building the native tools needs the .NET SDK 10' >&2; exit 1; }
-    dotnet publish "$2" -c Release -r "$RID" -nologo -v quiet --artifacts-path "$WORK/$1-artifacts" -o "$WORK/$1-$RID" > "$WORK/$1.log" 2>&1 \
+    dotnet publish "$2" -c Release -r "$RID" -nologo -v quiet ${4:+"$4"} --artifacts-path "$WORK/$1-artifacts" -o "$WORK/$1-$RID" > "$WORK/$1.log" 2>&1 \
         || { tail -30 "$WORK/$1.log" >&2; echo "[RED] $1 did not build for $RID" >&2; exit 1; }
     cp "$WORK/$1-$RID/$1" "$3"; chmod +x "$3"
     echo "$1 ($RID): source $("$3" --source-sha), sha256 $(sha256sum "$3" | cut -c1-16)"
@@ -40,7 +40,10 @@ spirv_cross() {   # as dm/gfx/tools/spirv_cross_bin/build.sh: the pinned commit 
 
 for t in ${*:-dmsh_xlate nx_extract spirv-cross}; do
     case $t in
-        dmsh_xlate) dotnet_tool dmsh_xlate "$REPO/dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj" "$REPO/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate" ;;
+        dmsh_xlate)   # the source digest tool_lock.py checks, stamped as dm/tools/native_tools.sh stamps it (dmsh_chain.py --xlate-source-sha)
+            xlate_sha=$(python3 "$REPO/dm/gfx/tools/dmsh_chain.py" --xlate-source-sha) || { echo '[RED] dmsh_chain.py --xlate-source-sha failed (python3?)' >&2; exit 1; }
+            dotnet_tool dmsh_xlate "$REPO/dm/gfx/tools/dmsh_xlate/dmsh_xlate.csproj" "$REPO/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate" "-p:XlateSourceSha=$xlate_sha"
+            got=$("$REPO/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate" --source-sha); [ "$got" = "$xlate_sha" ] || { echo "[RED] dmsh_xlate says source $got, not $xlate_sha" >&2; exit 1; } ;;
         nx_extract) dotnet_tool nx_extract "$REPO/dm/tools/nx_extract/nx_extract.csproj" "$REPO/dm/tools/nx_extract_bin/nx_extract" ;;
         spirv-cross) spirv_cross ;;
         *) echo "usage: build_tools.sh [dmsh_xlate] [nx_extract] [spirv-cross]" >&2; exit 2 ;;

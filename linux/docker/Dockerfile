@@ -8,10 +8,11 @@ ARG SWIFT_IMAGE=swift:noble
 
 # ---- the repository's native tools for Linux: shader translator, NSP extraction, SPIRV-Cross ----
 FROM mcr.microsoft.com/dotnet/sdk:10.0-noble AS tools
-RUN apt-get update && apt-get install -y --no-install-recommends clang zlib1g-dev cmake git make ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends clang zlib1g-dev cmake git make ca-certificates python3 && rm -rf /var/lib/apt/lists/*
 ENV CC=clang CXX=clang++
 WORKDIR /src
 COPY dm/gfx/tools/dmsh_xlate dm/gfx/tools/dmsh_xlate
+COPY dm/gfx/tools/dmsh_chain.py dm/gfx/tools/dmsh_chain.py
 COPY dm/gfx/tools/spirv_cross_bin dm/gfx/tools/spirv_cross_bin
 COPY dm/third_party/ryujinx dm/third_party/ryujinx
 COPY dm/tools/nx_extract dm/tools/nx_extract
