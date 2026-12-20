@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -61,6 +62,182 @@ def spirv_with_bindings(bindings):
         words.extend(((4 << 16) | vs.OP_DECORATE, variable, vs.DEC_BINDING, binding))
         words.extend(((4 << 16) | vs.OP_DECORATE, variable, vs.DEC_SET, descriptor_set))
     return struct.pack(f'<{len(words)}I', *words)
+
+
+class UcfbShaders(unittest.TestCase):
+    def test_finds_size_delimited_modules_in_core_and_launcher(self):
+        def chunk(tag, data):
+            return struct.pack('<4sI', tag, len(data)) + data + bytes(-len(data) % 4)
+
+        def shader(tag, data):
+            return chunk(tag, struct.pack('<I', len(data)) + data)
+
+        vertex = spirv_with_bindings([(1, 0, 3)])
+        fragment = spirv_with_bindings([(1, 0, 4)])
+        bad_length = struct.pack('<I', len(vertex) + 4) + vertex
+        overrun = vertex + struct.pack('<I', (8 << 16) | 71)
+        stages = chunk(b'VSP_', chunk(b'VS__', bad_length) + shader(b'VS__', vertex) + shader(b'VS__', overrun))
+        stages += chunk(b'PSP_', shader(b'PS__', fragment))
+        level = chunk(b'ucfb', chunk(b'SHDR', chunk(b'RTYP', b'ui\0') + chunk(b'PIPE', stages)))
+        launcher = chunk(b'ucfb', chunk(b'BIN_', chunk(b'NAME', b'ui\0') + chunk(b'BIN_', level + b'\0\0')))
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / 'a.lvl').write_bytes(level)
+            (root / 'b.lvl').write_bytes(launcher)
+            (root / 'c.lvl').write_bytes(level[:-8])
+            (root / 'd.lvl').write_bytes(chunk(b'ucfb', chunk(b'tex_', shader(b'VS__', vertex))))
+            self.assertEqual(sorted(Path(p).name for p in vs.spirv_files(str(root))), ['a.lvl', 'b.lvl'])
+            self.assertEqual({data for _, _, data in vs.spirv_sources([str(root)])}, {vertex, fragment})
+
+    def test_spirv_sources_normalizes_windows_separators(self):
+        shader = spirv_with_bindings([(1, 0, 0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'sub').mkdir()
+            (root / 'sub/a.spv').write_bytes(shader)
+            real_os = vs.os
+            class _WinPath:
+                @staticmethod
+                def relpath(p, start_dir): return real_os.path.relpath(p, start_dir).replace('/', '\\')
+                def __getattr__(self, name): return getattr(real_os.path, name)
+            class _WinOS:
+                sep = '\\'
+                path = _WinPath()
+                def __getattr__(self, name): return getattr(real_os, name)
+
+            with patch.object(vs, 'os', _WinOS()):
+                got = list(vs.spirv_sources([str(root)]))
+            self.assertEqual(got, [(hashlib.sha256(shader).hexdigest()[:16], '/sub/a.spv', shader)])
+
+
+@unittest.skipUnless(shutil.which('xcrun'), 'GRO shader decoding uses the Xcode C++ compiler')
+class GroShaders(unittest.TestCase):
+    def test_cache_members_decode_in_romfs_image_and_deduplicate(self):
+        import romfs_image
+
+        def record(bound, footer):
+            # SMOL-V v0 encoding of OpCapability Shader, followed by the engine footer.
+            return struct.pack('<4s5I', b'LOMS', 0x10000, 0, bound, 0, 28) + b'\x91\x02\x01' + bytes([footer, 0, 0, 0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            cache = root / 'shaders.gro'
+            with zipfile.ZipFile(cache, 'w', zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('ShaderCache/VLK-SPV/first.shc', record(1, 1))
+                archive.writestr('ShaderCache/VLK-SPV/same.shc', record(1, 2))
+                archive.writestr('ShaderCache/VLK-SPV/second.shc', record(2, 3))
+                archive.writestr('ShaderCache/VLK-SPV/ignored.shc', b'ZIPO' + bytes(30))
+                archive.writestr('assets/ignored.shc', record(3, 4))
+            with zipfile.ZipFile(root / 'pipelines.gro', 'w') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/pc.shc', b'ZIPO' + bytes(30))
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            self.assertEqual([Path(path).name for path in vs.spirv_files(str(image))], ['shaders.gro'])
+            expected = []
+            for name, bound in (('first', 1), ('second', 2)):
+                data = struct.pack('<7I', vs.MAGIC, 0x10000, 0, bound, 0, 0x20011, 1)
+                expected.append((hashlib.sha256(data).hexdigest()[:16], f'/shaders.gro!ShaderCache/VLK-SPV/{name}.shc', data))
+            self.assertEqual(list(vs.spirv_sources([str(image)])), expected)
+
+            with zipfile.ZipFile(cache, 'a') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/bad.shc', b'LOMS' + bytes(30))
+            with self.assertRaisesRegex(ValueError, r'bad\.shc: SMOL-V decoder rejected the shader'):
+                list(vs.spirv_sources([str(root)]))
+
+
+class FslShaders(unittest.TestCase):
+    @staticmethod
+    def pack_fsl(modules, *, header_size=36, gap=0):
+        header = bytearray(header_size)
+        header[:4] = b'@FSL'
+        struct.pack_into('<I', header, 4, len(modules))
+        offset = header_size + 24 * len(modules) + gap
+        table = bytearray()
+        body = bytearray(gap)
+        for index, module in enumerate(modules):
+            table += struct.pack('<QQQ', index, offset, len(module))
+            body += module
+            offset += len(module)
+        return bytes(header + table + body)
+
+    def test_extracts_single_and_multi_derivative_containers_across_header_versions(self):
+        first = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        self.assertEqual(list(vs.fsl_modules(self.pack_fsl([first]))), [(60, first)])
+        self.assertEqual(
+            list(vs.fsl_modules(self.pack_fsl([first, second]))),
+            [(84, first), (84 + len(first), second)],
+        )
+        self.assertEqual(list(vs.fsl_modules(self.pack_fsl([first], gap=4))), [(64, first)])
+        self.assertEqual(list(vs.fsl_modules(self.pack_fsl([first], header_size=12))), [(36, first)])
+        self.assertEqual(
+            list(vs.fsl_modules(self.pack_fsl([first, second], header_size=12))),
+            [(60, first), (60 + len(first), second)],
+        )
+
+    def test_rejects_malformed_and_non_spirv_containers(self):
+        valid = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        one = self.pack_fsl([valid])
+        two = self.pack_fsl([valid, second])
+
+        high_offset = bytearray(one)
+        struct.pack_into('<Q', high_offset, 44, (1 << 32) | 60)
+        high_size = bytearray(one)
+        struct.pack_into('<Q', high_size, 52, (1 << 32) | len(valid))
+        low_offset = bytearray(one)
+        struct.pack_into('<Q', low_offset, 44, 20)
+        overlap = bytearray(two)
+        struct.pack_into('<Q', overlap, 68, 84)
+        unaligned = bytearray(one)
+        struct.pack_into('<Q', unaligned, 52, len(valid) - 1)
+        huge_count = bytearray(one)
+        struct.pack_into('<I', huge_count, 4, 0xffffffff)
+
+        bad_cases = [
+            b'XXXX' + one[4:],
+            b'@FSL',
+            self.pack_fsl([]),
+            bytes(huge_count),
+            bytes(high_offset),
+            bytes(high_size),
+            bytes(low_offset),
+            bytes(overlap),
+            one[:-4],
+            bytes(unaligned),
+            self.pack_fsl([valid + b'\0\0\0\0']),
+            self.pack_fsl([b'DXBC' + bytes(40)]),
+        ]
+        for data in bad_cases:
+            self.assertEqual(list(vs.fsl_modules(data)), [])
+
+    def test_discovers_deduplicates_and_reads_romfs_image(self):
+        import romfs_image
+
+        first = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            (root / 'one.frag').write_bytes(self.pack_fsl([first, second]))
+            (root / 'two.vert').write_bytes(self.pack_fsl([first], header_size=12))
+            (root / 'bad.frag').write_bytes(self.pack_fsl([b'DXBC' + bytes(40)]))
+            (root / 'plain.spv').write_bytes(first)
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            for source in (str(root), str(image)):
+                inputs = sorted((Path(path).name, kind) for path, kind in vs.spirv_inputs(source))
+                self.assertEqual(inputs, [('one.frag', 'fsl'), ('plain.spv', 'spirv'), ('two.vert', 'fsl')])
+                found = list(vs.spirv_sources([source]))
+                self.assertEqual(
+                    found,
+                    [
+                        (hashlib.sha256(first).hexdigest()[:16], f'/one.frag@{84:#x}', first),
+                        (hashlib.sha256(second).hexdigest()[:16], f'/one.frag@{84 + len(first):#x}', second),
+                    ],
+                )
 
 
 def translate_file(path, tmp):
@@ -190,6 +367,38 @@ class VkShaders(unittest.TestCase):
         self.assertIn('[[viewport_array_index]]', srcs[1])
         self.assertIn(f'vk_{key}_vp1(', srcs[1])
         self.assertEqual(len(self.translate(VERTEX_VIEWPORT.replace('BuiltIn InstanceIndex', 'BuiltIn VertexIndex'))[3]), 1)
+
+    def test_same_entry_name_in_vertex_and_fragment(self):
+        asm = VERTEX_VIEWPORT.replace('OpDecorate %instance', 'OpEntryPoint Fragment %fragment "main" %color\n'
+                                      'OpExecutionMode %fragment OriginUpperLeft\nOpDecorate %color Location 1\nOpDecorate %instance', 1)
+        asm = asm.replace('%main = OpFunction', '%color = OpVariable %vec_out Output\n%main = OpFunction')
+        asm += '%fragment = OpFunction %void None %fn\n%fragment_entry = OpLabel\nOpStore %color %pos\nOpReturn\nOpFunctionEnd\n'
+        path = self.assemble(asm)
+        data = path.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        rows = vs.module_entries((key, str(path), data), str(self.tmp))
+        self.assertEqual([(k, row[1]) for k, _, row in rows], [(key, 'vert'), (key, 'frag')])
+        self.assertEqual(rows[0][1], rows[1][1])
+        vert, frag = [Path(row[3][0]).read_text() for _, _, row in rows]
+        self.assertEqual(vert.count('[[user(locn1)]]'), 1)
+        self.assertIn('[[position]]', vert)
+        self.assertIn('[[color(1)]]', frag)
+        self.assertNotIn('[[position]]', frag)
+
+    def test_hovercraft_archive_reads_only_whole_shader_records(self):
+        import zlib
+        from hovercraft import RECORD
+
+        data = self.assemble(VERTEX_VIEWPORT).read_bytes()
+        def record(name, payload, size=None):
+            if size is None: size = len(payload)
+            return RECORD + bytes(12) + struct.pack('<HHH', len(name), size >> 16, size & 0xffff) + name + payload
+
+        path = self.tmp / 'title.dtz'
+        valid = record(b'vertex.spv\0', data)
+        path.write_bytes(zlib.compress(record(b'metadata.cfg\0', b'{}') + valid +
+                                       record(b'truncated.spv\0', data, len(data) + 4)))
+        self.assertEqual([blob for _, blob in vs.embedded_modules(str(path), 'dtz')], [data])
 
     def test_viewport_variant_preserves_unsigned_bone_indices(self):
         asm = VERTEX_VIEWPORT.replace('%position %route', '%position %route %bones', 1)
@@ -368,6 +577,16 @@ OpFunctionEnd
 
 
 class ShaderTable(unittest.TestCase):
+    def test_tessellation_interface_checks_locations_and_metal_alignment(self):
+        producer = 'struct hull {\n    float2 uv;\n    spvUnsafeArray<float4, 2> lighting;\n};'
+        consumer = 'struct domain {\n    float2 texcoord;\n    spvUnsafeArray<float4, 2> inputs;\n};'
+        out = vs.tess_layout(producer, 'hull', [{'name': 'uv', 'location': 0}, {'name': 'lighting', 'location': 1}])
+        assert out is not None
+        self.assertEqual(out[0], 48)
+        self.assertEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 1}]))
+        self.assertNotEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 2}]))
+        self.assertIsNone(vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}]))
+
     # T20: losing array kinds or offset rows breaks bindless lookup; a wrong stage or local size breaks compute dispatch.
     def test_argument_arrays_dynamic_offsets_and_discrete_sets(self):
         reflection = {
@@ -443,6 +662,298 @@ class ShaderTable(unittest.TestCase):
         self.assertEqual(run.call_count, 3, 'the specialized-size module must not be translated')
         self.assertIn('comp', run.call_args_list[1].args[0])
         self.assertNotIn('--msl', run.call_args_list[2].args[0])
+
+    def test_aliased_bindings_get_distinct_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            spv = Path(td) / 'aliased.spv'
+            spv.write_bytes(spirv_with_bindings([(10, 2, 0), (11, 2, 0), (12, 2, 0), (20, 3, 0)]))
+            reflection = {
+                'entryPoints': [{'name': 'main', 'mode': 'frag'}],
+                'textures': [
+                    {'type': 'sampler2D', 'name': '_10', 'set': 2, 'binding': 0},
+                    {'type': 'sampler2D', 'name': '_11', 'set': 2, 'binding': 0},
+                    {'type': 'sampler2D', 'name': '_12', 'set': 2, 'binding': 0},
+                ],
+                'ubos': [{'type': '_U', 'name': '_20', 'set': 3, 'binding': 0}],
+            }
+            rewritten_bindings = {}
+
+            def cross(args, **kwargs):
+                if '--reflect' in args:
+                    return SimpleNamespace(stdout=json.dumps(reflection), stderr='', returncode=0)
+                in_spv = Path(args[1]).read_bytes()
+                words = list(struct.unpack(f'<{len(in_spv) // 4}I', in_spv))
+                dec = vs.decorations(words)
+                rewritten_bindings.update({vid: d['binding'] for vid, d in dec.items()})
+                name = args[args.index('--rename-entry-point') + 2]
+                output = Path(args[args.index('--output') + 1])
+                output.write_text(
+                    f'fragment void {name}(constant int& u [[buffer(0)]], '
+                    f'texture2d<float> a [[texture({dec[10]["binding"]})]], '
+                    f'texture2d<float> b [[texture({dec[11]["binding"]})]], '
+                    f'texture2d<float> c [[texture({dec[12]["binding"]})]], '
+                    f'sampler sa [[sampler({dec[10]["binding"]})]], '
+                    f'sampler sb [[sampler({dec[11]["binding"]})]], '
+                    f'sampler sc [[sampler({dec[12]["binding"]})]]) {{ }}\n'
+                )
+                return SimpleNamespace(stdout='', stderr='', returncode=0)
+
+            with patch.object(vs.subprocess, 'run', side_effect=cross):
+                row = translate_file(spv, td)
+
+        self.assertEqual(row[1], 'frag')
+        self.assertEqual((rewritten_bindings[10], rewritten_bindings[11], rewritten_bindings[12]), (0, 1, 2))
+        self.assertEqual(row[2], ['c:2.0=0', 'c:2.0=1', 'c:2.0=2', 'u:3.0=0'])
+
+
+@unittest.skipUnless(shutil.which('spirv-as'), 'geometry shader tests need spirv-as')
+class GeomMeshLowering(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def assemble(self, asm):
+        out = self.tmp / f'{hashlib.sha256(asm.encode()).hexdigest()[:12]}.spv'
+        subprocess.run(['spirv-as', '--target-env', 'vulkan1.0', '-o', str(out)],
+                       input=asm, text=True, check=True)
+        return out
+
+    def test_point_and_line_geometry_lower_to_valid_mesh_msl(self):
+        import vk_geom
+        point_gs = '''OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main "main" %gl_in %out_v %out_col %in_col
+OpExecutionMode %main InputPoints
+OpExecutionMode %main Invocations 1
+OpExecutionMode %main OutputTriangleStrip
+OpExecutionMode %main OutputVertices 4
+OpDecorate %PC Block
+OpMemberDecorate %PC 0 Offset 0
+OpDecorate %PV Block
+OpMemberDecorate %PV 0 BuiltIn Position
+OpDecorate %PVO Block
+OpMemberDecorate %PVO 0 BuiltIn Position
+OpDecorate %in_col Location 0
+OpDecorate %out_col Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%v4f = OpTypeVector %float 4
+%u1 = OpConstant %uint 1
+%i0 = OpConstant %int 0
+%f0 = OpConstant %float 0.0
+%PC = OpTypeStruct %float
+%p_pc = OpTypePointer PushConstant %PC
+%p_pcf = OpTypePointer PushConstant %float
+%pc = OpVariable %p_pc PushConstant
+%PV = OpTypeStruct %v4f
+%a_pv = OpTypeArray %PV %u1
+%p_in_apv = OpTypePointer Input %a_pv
+%p_in_v4 = OpTypePointer Input %v4f
+%gl_in = OpVariable %p_in_apv Input
+%a_v4 = OpTypeArray %v4f %u1
+%p_in_av4 = OpTypePointer Input %a_v4
+%in_col = OpVariable %p_in_av4 Input
+%PVO = OpTypeStruct %v4f
+%p_out_pv = OpTypePointer Output %PVO
+%p_out_v4 = OpTypePointer Output %v4f
+%out_v = OpVariable %p_out_pv Output
+%out_col = OpVariable %p_out_v4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%hp = OpAccessChain %p_pcf %pc %i0
+%h = OpLoad %float %hp
+%nh = OpFNegate %float %h
+%pp = OpAccessChain %p_in_v4 %gl_in %i0 %i0
+%pos = OpLoad %v4f %pp
+%cp = OpAccessChain %p_in_v4 %in_col %i0
+%col = OpLoad %v4f %cp
+%d0 = OpCompositeConstruct %v4f %nh %nh %f0 %f0
+%d1 = OpCompositeConstruct %v4f %nh %h %f0 %f0
+%d2 = OpCompositeConstruct %v4f %h %nh %f0 %f0
+%d3 = OpCompositeConstruct %v4f %h %h %f0 %f0
+%op = OpAccessChain %p_out_v4 %out_v %i0
+%p0 = OpFAdd %v4f %pos %d0
+OpStore %op %p0
+OpStore %out_col %col
+OpEmitVertex
+%p1 = OpFAdd %v4f %pos %d1
+OpStore %op %p1
+OpStore %out_col %col
+OpEmitVertex
+%p2 = OpFAdd %v4f %pos %d2
+OpStore %op %p2
+OpStore %out_col %col
+OpEmitVertex
+%p3 = OpFAdd %v4f %pos %d3
+OpStore %op %p3
+OpStore %out_col %col
+OpEmitVertex
+OpEndPrimitive
+OpReturn
+OpFunctionEnd
+'''
+        data = self.assemble(point_gs).read_bytes()
+        words = list(struct.unpack(f'<{len(data) // 4}I', data))
+        mesh_words, info = vk_geom.lower_geometry_to_mesh(words)
+        self.assertIsNotNone(mesh_words, info)
+        self.assertEqual((info.in_verts, info.out_kind, info.max_verts, info.max_prims, info.invocations),
+                         (1, 'triangles', 4, 2, 1))
+        if shutil.which('spirv-val'):
+            out_spv = self.tmp / 'mesh.spv'
+            out_spv.write_bytes(struct.pack(f'<{len(mesh_words)}I', *mesh_words))
+            r = subprocess.run(['spirv-val', '--target-env', 'vulkan1.2', str(out_spv)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, field, res, msls, _ = vs.one((key, '/pt.spv', data), str(self.tmp), has_geom=True)
+        self.assertEqual(field, 'geom:1,3,4,2,1')
+        self.assertEqual(res, ['p:0.0=0'])
+        self.assertEqual(len(msls), 1)
+        src = Path(msls[0]).read_text()
+        self.assertIn('[[mesh]]', src)
+        self.assertIn('[[buffer(28)]]', src)
+        self.assertIn('[[buffer(29)]]', src)
+        self.assertIn('static inline void spvSetMeshOutputsEXT(', src)
+        self.assertIn('-(spvV.gl_Position.y)', src)
+
+    def test_vertex_capture_layout_with_push_constants_and_geom(self):
+        vert_asm = '''OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %in_pos %out_pos %out_col
+OpDecorate %UB Block
+OpMemberDecorate %UB 0 Offset 0
+OpDecorate %ub DescriptorSet 0
+OpDecorate %ub Binding 0
+OpDecorate %PC Block
+OpMemberDecorate %PC 0 Offset 0
+OpDecorate %in_pos Location 0
+OpDecorate %out_pos BuiltIn Position
+OpDecorate %out_col Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%i0 = OpConstant %int 0
+%v4f = OpTypeVector %float 4
+%UB = OpTypeStruct %v4f
+%p_ub = OpTypePointer Uniform %UB
+%p_ub4 = OpTypePointer Uniform %v4f
+%ub = OpVariable %p_ub Uniform
+%PC = OpTypeStruct %v4f
+%p_pc = OpTypePointer PushConstant %PC
+%p_pc4 = OpTypePointer PushConstant %v4f
+%pc = OpVariable %p_pc PushConstant
+%p_in4 = OpTypePointer Input %v4f
+%p_out4 = OpTypePointer Output %v4f
+%in_pos = OpVariable %p_in4 Input
+%out_pos = OpVariable %p_out4 Output
+%out_col = OpVariable %p_out4 Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%a = OpLoad %v4f %in_pos
+%up = OpAccessChain %p_ub4 %ub %i0
+%uv = OpLoad %v4f %up
+%pp = OpAccessChain %p_pc4 %pc %i0
+%pv = OpLoad %v4f %pp
+%pos = OpFAdd %v4f %a %uv
+OpStore %out_pos %pos
+OpStore %out_col %pv
+OpReturn
+OpFunctionEnd
+'''
+        data = self.assemble(vert_asm).read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, field, res, msls, _ = vs.one((key, '/v.spv', data), str(self.tmp), has_geom=True)
+        self.assertEqual(res, ['u:0.0=0', 'p:0.0=1'])
+        self.assertTrue(field.startswith('vert:g:32,'), field)
+        self.assertEqual(len(msls), 2)
+        tv = (self.tmp / f'{key}_tv.metal').read_text()
+        self.assertIn('[[buffer(0)]]', tv)
+        self.assertIn('[[buffer(1)]]', tv)
+        self.assertIn('[[buffer(28)]]', tv)
+
+    def test_unsupported_adjacency_geometry_returns_none(self):
+        import vk_geom
+        adj_gs = '''OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main "main"
+OpExecutionMode %main InputLinesAdjacency
+OpExecutionMode %main OutputTriangleStrip
+OpExecutionMode %main OutputVertices 4
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+'''
+        data = self.assemble(adj_gs).read_bytes()
+        words = list(struct.unpack(f'<{len(data) // 4}I', data))
+        mesh_words, _ = vk_geom.lower_geometry_to_mesh(words)
+        self.assertIsNone(mesh_words)
+
+    def test_precise_normalize_and_mac_relaxed_math(self):
+        asm = '''OpCapability Shader
+%ext = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in_v %out_c
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in_v Location 0
+OpDecorate %out_c Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v3f = OpTypeVector %f32 3
+%v4f = OpTypeVector %f32 4
+%f0 = OpConstant %f32 0
+%f1 = OpConstant %f32 1
+%p_in = OpTypePointer Input %v3f
+%p_out = OpTypePointer Output %v4f
+%in_v = OpVariable %p_in Input
+%out_c = OpVariable %p_out Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%v = OpLoad %v3f %in_v
+%n = OpExtInst %v3f %ext Normalize %v
+%m = OpExtInst %f32 %ext FMax %f0 %f1
+%nx = OpCompositeExtract %f32 %n 0
+%ny = OpCompositeExtract %f32 %n 1
+%nz = OpCompositeExtract %f32 %n 2
+%c = OpCompositeConstruct %v4f %nx %ny %nz %m
+OpStore %out_c %c
+OpReturn
+OpFunctionEnd
+'''
+        spv = self.assemble(asm)
+        data = spv.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        _, _, _, msls, _ = vs.one((key, '/n.spv', data), str(self.tmp))
+        src = Path(msls[0]).read_text()
+        self.assertIn('precise::normalize(', src)
+        self.assertNotIn('fast::normalize(', src)
+        self.assertIn('precise::max(', src)
+
+        seen_extra = []
+        def fake_metallib(msl_files, out_dir, sdk, extra):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            seen_extra.append((sdk, list(extra)))
+            lib = Path(out_dir) / 'vk_shaders.metallib'
+            lib.write_bytes(b'MTLB')
+            return str(lib)
+        out_dir = self.tmp / 'out'
+        with patch.object(sys, 'argv', ['vk_shaders.py', str(spv.parent), str(out_dir)]), \
+             patch.object(vs, 'metallib', side_effect=fake_metallib):
+            vs.main()
+        self.assertEqual(len(seen_extra), 1)
+        self.assertEqual(seen_extra[0][0], 'macosx')
+        self.assertIn('-fmetal-math-mode=relaxed', seen_extra[0][1])
+
 
 
 if __name__ == '__main__':

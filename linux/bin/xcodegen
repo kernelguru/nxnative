@@ -60,7 +60,8 @@ def main(argv):
             'configFiles': {k: str((root / v).resolve()) for k, v in (y.get('configFiles') or {}).items()},
             'projectSettings': (y.get('settings') or {}), 'settings': t.get('settings') or {}, 'sources': sources,
             'info': str((root / info['path']).resolve()) if info.get('path') else None,
-            'postBuildScripts': [s.get('name', '') for s in t.get('postBuildScripts') or []]}
+            'postBuildScripts': [s.get('name', '') for s in t.get('postBuildScripts') or []],
+            'sdkDependencies': [d['sdk'] for d in t.get('dependencies') or [] if isinstance(d, dict) and d.get('sdk')]}   # dependencies: - sdk: X.framework / libY.tbd (linked by xcodebuild)
     (proj / 'nxn_project.json').write_text(json.dumps(desc, indent=1))
     if '-q' not in argv: print(f'Created project at {proj}')
     return 0

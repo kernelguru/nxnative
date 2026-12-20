@@ -217,7 +217,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool wide = metalAtomics && size == SuatomSize.U64;
             if (wide &&
                 (compareAndSwap || hasPredicateResult || dest != RegisterConsts.RegisterZeroIndex || atomicOp is not (SuatomOp.Max or SuatomOp.Min) ||
-                 isBindless || (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
+                 (dimensions != SuDim._2d && dimensions != SuDim._2dArray && dimensions != SuDim._3d)))
             {
                 throw new NotSupportedException($"Metal 64-bit image atomics: only a 2D / 2D-array / 3D U64 max or min with no result ({atomicOp}, {dimensions}).");
             }
@@ -357,7 +357,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool useComponents,
             bool byteAddress,
             bool isBindless,
-            int cbufSlot = TextureOperation.DefaultCbufSlot)
+            int cbufSlot = TextureOperation.DefaultCbufSlot,
+            RegisterType handleType = RegisterType.Gpr)
         {
             if (context.TranslatorContext.RayTracingProgram != null)
                 throw new InvalidOperationException("RT surface loads require a separately defined typed image-load contract.");
@@ -388,7 +389,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(context.Copy(Register(srcC, handleType)));
             }
 
             int coordsCount = type.Dimensions;
@@ -649,7 +650,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             bool byteAddress,
             bool isBindless,
             int cbufSlot = TextureOperation.DefaultCbufSlot,
-            TextureFormat? forcedFormat = null)
+            TextureFormat? forcedFormat = null,
+            RegisterType handleType = RegisterType.Gpr)
         {
             if (context.TranslatorContext.RayTracingProgram != null && !forcedFormat.HasValue)
             {
@@ -657,7 +659,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     throw new InvalidOperationException("RT surface stores support only bound, formatted R/RG/RGBA operations.");
                 RayTracingSurfaces.EmitFormattedStore(context, imm, cbufSlot, format =>
                     EmitSust(context, cacheOp, dimensions, size, imm, componentMask, srcA, srcB, srcC,
-                        useComponents, byteAddress, isBindless, cbufSlot, format));
+                        useComponents, byteAddress, isBindless, cbufSlot, format, handleType));
                 return;
             }
             SamplerType type = ConvertSamplerType(dimensions);
@@ -694,7 +696,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (isBindless)
             {
-                sourcesList.Add(context.Copy(Register(srcC, RegisterType.Gpr)));
+                sourcesList.Add(context.Copy(Register(srcC, handleType)));
             }
 
             int coordsCount = type.Dimensions;

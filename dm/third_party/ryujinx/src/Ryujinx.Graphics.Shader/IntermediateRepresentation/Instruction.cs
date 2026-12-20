@@ -131,9 +131,21 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         SubgroupBarrier,
         // nxnative: Ampere LDSM in a compute shader (InstEmitAmpereTensor.ALdsm), lowered to its per-lane emulation by TensorPass once the HMMAs it feeds are known
         MatrixLoad,
+        // nxnative: Ampere MOVM.16.MT88 in a compute shader (InstEmitAmpereTensor.AMovm), lowered to its per-lane emulation by TensorPass once the HMMAs whose B it is are known
+        MatrixMove,
         // nxnative: opaque-triangle traversal for a software continuation
         // scheduler. Writes a typed private hit context; never reads BVH bytes.
         RayQueryTrace,
+        Sam,
+        Ram,
+        // nxnative: Ampere MUFU.TANH (InstEmitAmpereAlu.AMufu)
+        HyperbolicTangent,
+        // nxnative: SHFL with a constant lane inside a quad segment (ShufflePass), as SPIR-V quad ops. QuadBroadcast(value, lane 0-3);
+        // QuadSwap(value, direction 0 horizontal = xor 1, 1 vertical = xor 2, 2 diagonal = xor 3). Appended so earlier values keep their numbers.
+        QuadBroadcast,
+        QuadSwap,
+        // nxnative: Ampere TTU inline RayQuery step (InstEmitAmpereTtu): reads/writes private ttu_state memory and advances SPIR-V RayQueryKHR.
+        TtuStep,
 
         Count,
 

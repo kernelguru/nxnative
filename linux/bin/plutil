@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+# plutil for the Linux build: the subset dm/ios/tools/build_ipa.sh uses, with macOS's arguments.
+#   plutil -replace|-insert <keypath> -string|-bool|-integer|-float|-date|-data|-json|-xml <value> [-o out] [--] <file>...
+#   plutil -remove <keypath> [-o out] [--] <file>...
+#   plutil -convert xml1|binary1|json [-o out|-] [-r] [--] <file>...
+#   plutil -extract <keypath> xml1|binary1|json|raw [-o out|-] [--] <file>
+#   plutil -lint <file>...      plutil -p <file>
+# Key paths are dot-separated (Key.Sub.0), as on macOS. A file keeps its format unless -convert names one.
+import base64, json, plistlib, sys
+from datetime import datetime
+
+
+def die(msg, code=1):
+    print(f'plutil: {msg}', file=sys.stderr); sys.exit(code)
+
+
+def load(path):
+    try:
+        with open(path, 'rb') as f: data = f.read()
+    except OSError as e: die(f'{path}: {e.strerror}')
+    fmt = plistlib.FMT_BINARY if data.startswith(b'bplist') else plistlib.FMT_XML
+    if data.lstrip()[:1] in (b'{', b'[') and not data.startswith(b'bplist'):
+        try: return json.loads(data), 'json'
+        except ValueError: pass
+    try: return plistlib.loads(data), fmt
+    except Exception as e: die(f'{path}: not a property list ({e})')
+
+
+def dump(obj, fmt, out):
+    if fmt == 'json':
+        def conv(o):
+            if isinstance(o, dict): return {k: conv(v) for k, v in o.items()}
+            if isinstance(o, list): return [conv(v) for v in o]
+            if isinstance(o, bytes): return base64.b64encode(o).decode()
+            if isinstance(o, datetime): return o.isoformat() + 'Z'
+            return o
+        data = json.dumps(conv(obj), ensure_ascii=False).encode()
+    elif fmt == 'raw':
+        if isinstance(obj, (dict, list)): die('-extract raw needs a value, not a dictionary or array')
+        data = (('true' if obj else 'false') if isinstance(obj, bool) else str(obj)).encode() + b'\n'
+    else:
+        data = plistlib.dumps(obj, fmt=fmt, sort_keys=False)
+    if out == '-': sys.stdout.buffer.write(data)
+    else:
+        with open(out, 'wb') as f: f.write(data)
+
+
+FMTS = {'xml1': plistlib.FMT_XML, 'binary1': plistlib.FMT_BINARY, 'json': 'json', 'raw': 'raw'}
+
+
+def keys(path):
+    return [int(k) if k.isdigit() else k for k in path.split('.')]
+
+
+def parent(root, ks, create):
+    cur = root
+    for k in ks[:-1]:
+        if isinstance(cur, list):
+            if not isinstance(k, int) or k >= len(cur): die(f'no value at that key path')
+            cur = cur[k]
+        else:
+            if k not in cur:
+                if not create: die('no value at that key path')
+                cur[k] = {}
+            cur = cur[k]
+    return cur
+
+
+def typed(kind, text):
+    if kind == '-string': return text
+    if kind == '-bool':
+        if text.lower() in ('yes', 'true', '1'): return True
+        if text.lower() in ('no', 'false', '0'): return False
+        die(f'not a bool: {text}')
+    if kind == '-integer': return int(text, 0)
+    if kind == '-float': return float(text)
+    if kind == '-date': return datetime.fromisoformat(text.rstrip('Z'))
+    if kind == '-data': return base64.b64decode(text)
+    if kind == '-json': return json.loads(text)
+    if kind == '-xml': return plistlib.loads(text.encode())
+    die(f'unknown type {kind}')
+
+
+def main(a):
+    if not a: die('no command', 2)
+    cmd, a = a[0], a[1:]
+    out, files, rest, i = None, [], [], 0
+    while i < len(a):
+        x = a[i]
+        if x == '--': files += a[i + 1:]; break
+        if x == '-o': out = a[i + 1]; i += 2; continue
+        if x in ('-r', '-s'): i += 1; continue
+        rest.append(x); i += 1
+    if cmd in ('-replace', '-insert'):
+        if len(rest) < 3: die(f'{cmd} needs a key path, a type and a value', 2)
+        kp, kind, text, files = rest[0], rest[1], rest[2], files + rest[3:]
+        v = typed(kind, text)
+        for f in files:
+            obj, fmt = load(f); ks = keys(kp); p = parent(obj, ks, True); k = ks[-1]
+            if isinstance(p, list):
+                if cmd == '-insert': p.insert(k if isinstance(k, int) else len(p), v)
+                elif isinstance(k, int) and k < len(p): p[k] = v
+                else: die('no value at that key path')
+            else:
+                if cmd == '-insert' and k in p: die(f'value already exists at key path {kp}')
+                p[k] = v
+            dump(obj, fmt, out or f)
+    elif cmd == '-remove':
+        kp, files = rest[0], files + rest[1:]
+        for f in files:
+            obj, fmt = load(f); ks = keys(kp); p = parent(obj, ks, False)
+            try: del p[ks[-1]]
+            except (KeyError, IndexError, TypeError): die(f'no value to remove at key path {kp}')
+            dump(obj, fmt, out or f)
+    elif cmd == '-convert':
+        fmt, files = FMTS.get(rest[0]) if rest else None, files + rest[1:]
+        if fmt is None or fmt == 'raw': die('-convert needs xml1, binary1 or json', 2)
+        for f in files: obj, _ = load(f); dump(obj, fmt, out or f)
+    elif cmd == '-extract':
+        kp, fmt, files = rest[0], FMTS.get(rest[1]), files + rest[2:]
+        if fmt is None: die('-extract needs xml1, binary1, json or raw', 2)
+        obj, _ = load(files[0]); cur = obj
+        for k in keys(kp):
+            try: cur = cur[k]
+            except (KeyError, IndexError, TypeError): die(f'no value at key path {kp}')
+        dump(cur, fmt, out or '-')
+    elif cmd == '-lint':
+        for f in files + rest: load(f); print(f'{f}: OK')
+    elif cmd == '-p':
+        for f in files + rest:
+            obj, _ = load(f); print(json.dumps(obj, indent=2, default=str))
+    else: die(f'unsupported command {cmd} (linux/bin/plutil)', 2)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

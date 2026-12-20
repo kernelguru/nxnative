@@ -85,6 +85,9 @@ class ComputeLoops(unittest.TestCase):
         self.assertIn('wait_flag(q, dm_loop)', out)
         self.assertIn('wrapper(a.buf, dm_loop)', out)
         self.assertEqual(out.count('uint dm_lg = 0u;'), 1)
+        self.assertIn('static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)', out)
+        self.assertIn('return atomic_load_explicit(abort, memory_order_relaxed);', out)
+        self.assertIn(f'(n & {rewrite.LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u', out)
 
     def test_all_loop_forms_and_nested_calls_in_conditions(self):
         src = SPIN.replace('uint i = wrapper(a.buf);', '''uint i = 0u;
@@ -141,6 +144,46 @@ class ComputeLoops(unittest.TestCase):
         self.assertEqual(len(sites), 2)
         self.assertIn('for (uint j=0u;(j<2u) && dm_lg_go', out)
         self.assertIn('// for (;;) is a comment', out)
+
+    def test_proven_short_do_while_true_loop_skips_guard(self):
+        short_loop = HEADER + ARGS + '''
+kernel void main0(constant Args& a [[buffer(0)]])
+{
+    uint _9 = a.buf[0];
+    uint _10 = min(_9, 64u);
+    int _11 = 0;
+    if (_10 > 0u)
+    {
+        do
+        {
+            a.buf[1] += uint(_11);
+            int _12 = _11 + 1;
+            _11 = _12;
+            bool _13 = uint(_12) >= _10;
+            if (_13)
+            {
+                break;
+            }
+        } while (true);
+    }
+}
+'''
+        self.assertEqual(rewrite.compute_loops(short_loop), (short_loop, []))
+        # Also handles uint(_10) on RHS of >= (int bound clamped with min)
+        int_bound = short_loop.replace('uint _10 = min(_9, 64u);', 'int _10 = int(min(_9, 64u));').replace('_10 > 0u', '_10 > 0').replace('>= _10;', '>= uint(_10);')
+        self.assertEqual(rewrite.compute_loops(int_bound), (int_bound, []))
+        # Bound >= LOOP_ABORT_EVERY (1024) stays guarded
+        long_loop = short_loop.replace('64u', str(rewrite.LOOP_ABORT_EVERY) + 'u')
+        _, sites = rewrite.compute_loops(long_loop)
+        self.assertEqual(len(sites), 1)
+        # Continue inside loop stays guarded
+        with_cont = short_loop.replace('a.buf[1] += uint(_11);', 'if (_11 == 3) { continue; }\n            a.buf[1] += uint(_11);')
+        _, sites = rewrite.compute_loops(with_cont)
+        self.assertEqual(len(sites), 1)
+        # Nested loop stays guarded
+        nested = short_loop.replace('a.buf[1] += uint(_11);', 'for (uint k = 0u; k < 2u; k++) { a.buf[1] += k; }')
+        _, sites = rewrite.compute_loops(nested)
+        self.assertEqual(len(sites), 2)
 
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1')
     def test_gpu_host_attribution_and_legitimate_budgets(self):

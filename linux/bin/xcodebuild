@@ -45,7 +45,9 @@ def defaults(desc, deploy):
             'CONFIGURATION_TEMP_DIR': '$(OBJROOT)/$(PROJECT_NAME).build/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)',
             'TARGET_TEMP_DIR': '$(CONFIGURATION_TEMP_DIR)/$(TARGET_NAME).build', 'GCC_OPTIMIZATION_LEVEL': 's', 'SWIFT_OPTIMIZATION_LEVEL': '-O',
             'SWIFT_COMPILATION_MODE': 'wholemodule', 'TARGETED_DEVICE_FAMILY': '1', 'CLANG_ENABLE_MODULES': 'YES', 'GCC_C_LANGUAGE_STANDARD': 'gnu11',
-            'CLANG_CXX_LANGUAGE_STANDARD': 'gnu++20', 'DEAD_CODE_STRIPPING': 'NO',   # NO: the embedded modules are sections no symbol names (gen_embed.py), which lld's -dead_strip drops 'ENABLE_NS_ASSERTIONS': 'NO', 'CLANG_ENABLE_OBJC_WEAK': 'YES',
+            'CLANG_CXX_LANGUAGE_STANDARD': 'gnu++20', 'CLANG_CXX_LIBRARY': 'libc++',
+            'DEAD_CODE_STRIPPING': 'NO',   # NO: the embedded modules are sections no symbol names (gen_embed.py), which lld's -dead_strip drops
+            'ENABLE_NS_ASSERTIONS': 'NO', 'CLANG_ENABLE_OBJC_WEAK': 'YES',
             'DEBUG_INFORMATION_FORMAT': 'dwarf-with-dsym', 'SWIFT_VERSION': '5.0', 'LD_RUNPATH_SEARCH_PATHS': '$(inherited) @executable_path/Frameworks'}
 
 
@@ -346,6 +348,14 @@ def build(args):
     (objdir / 'objects.txt').write_text('\n'.join(shlex.quote(str(o)) for o in objs) + '\n')
     other = st.list('OTHER_LDFLAGS')
     have = {other[k + 1] for k, x in enumerate(other[:-1]) if x == '-framework'}
+    for d in desc.get('sdkDependencies') or []:   # project.yml's dependencies: - sdk: Photos.framework (or libz.tbd)
+        n = Path(d).name
+        if n.endswith('.framework'): fws.append(n[:-len('.framework')])
+        elif n.startswith('lib') and n.endswith(('.tbd', '.dylib')): other = other + [f'-l{n[3:].rsplit(".", 1)[0]}']
+        else: fail(f'unsupported sdk dependency {d}')
+    fws = list(dict.fromkeys(fws))
+    if any(p.suffix in CXX_EXT | OBJCXX_EXT for p, _ in units) and st.get('CLANG_CXX_LIBRARY', 'libc++') == 'libc++' and '-lc++' not in other:
+        other = other + ['-lc++']   # Xcode links libc++ when the target has C++ or Objective-C++ sources (the link runs as clang, not clang++)
     link += other + [x for f in fws if f not in have for x in ('-framework', f)]
     say(f'Ld {exe} normal arm64 ({len(objs)} objects; frameworks: {" ".join(sorted(have | set(fws)))})')
     r = subprocess.run(link, capture_output=True, text=True, errors='replace', env=dict(os.environ, NXN_SDK='iphoneos'))

@@ -37,8 +37,11 @@ static void composite_slots(void) {
     for (int k = 0; k < N - 1; k++) { const prog_t *c = bind_stages(&pv[k], 1); if (!k) first = c; S.prog = c; }   // the ring full, the first combination next to be replaced
     S.prog = bind_stages(&pv[0], 1);
     CHECK(S.prog == first, "binding the first combination again finds its slot");
+    uint64_t sg_before = atomic_load(&g_ser_gen), pg_before = atomic_load(&g_prog_ser_gen);
     const prog_t *np = bind_stages(&pv[N - 1], 1);
     CHECK(np != S.prog, "a new combination never takes the bound combination's slot");
+    CHECK(atomic_load(&g_ser_gen) == sg_before && atomic_load(&g_prog_ser_gen) > pg_before,
+          "bind_stages ring churn advances g_prog_ser_gen without bumping texture g_ser_gen");
     CHECK(np && prog_get(np)->sh[0] == keep[N - 1] && prog_get(np)->sh[1] == fs, "the new combination holds its own stages");
     CHECK(prog_get(S.prog)->sh[0] == keep[0], "the bound combination is left as it was");
     memset(S.bst, 0, sizeof S.bst); S.prog = NULL;
@@ -61,7 +64,7 @@ int main(void) { @autoreleasepool {
     id<MTLComputePipelineState> pa = [g_dev newComputePipelineStateWithFunction:a->fn error:&e], pb = [g_dev newComputePipelineStateWithFunction:b->fn error:&e];
     CHECK(pa && pb, "pipelines");
     mtl_sub_begin(); state_reset();
-    id<MTL4ComputeCommandEncoder> en = enc_c_begin(NULL); args_dirty_all();
+    id<MTL4ComputeCommandEncoder> en = enc_c_begin(); args_dirty_all();
     #define RUN(sh, ps) do { CHECK(encode_args((id<MTLCommandEncoder>)en, sh, 2, 0), #sh " encoded"); enc_c_pso(en, ps); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); \
                              [en barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice]; } while (0)
     bind_ssbo(x); bind_ubo(u1);
@@ -112,7 +115,7 @@ int main(void) { @autoreleasepool {
 
         x[0] = 0;
         mtl_sub_begin(); state_reset();
-        id<MTL4ComputeCommandEncoder> en2 = enc_c_begin(NULL); args_dirty_all();
+        id<MTL4ComputeCommandEncoder> en2 = enc_c_begin(); args_dirty_all();
         bind_ssbo(x); bind_ubo(u1);
         #define RUN2(sh, ps) do { CHECK(encode_args((id<MTLCommandEncoder>)en2, sh, 2, 0), #sh " encoded"); enc_c_pso(en2, ps); enc_c_dispatch(en2, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); \
                                   [en2 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice]; } while (0)
@@ -129,6 +132,7 @@ int main(void) { @autoreleasepool {
         uint64_t expected_gpu = old_arena->gpu + expected_off;
 
         uint64_t p_before = patch_n();
+        g_arena_epoch++; // force cbsize_table_u to allocate so this test exercises arena rollover inside patch
         RUN2(vc, pvc);   // patched encode across arena rollover: x[0] += u2[0] + 1 (= 17 -> total 19)
         CHECK(patch_n() == p_before + 1, "cbsize shader used args_cbuf_only patch path");
         CHECK(g_cur_arena != old_arena, "cbsize_table inside patch rolled over to a new arena");
@@ -155,7 +159,7 @@ int main(void) { @autoreleasepool {
 
         x[0] = 0; u3[0] = 7; u3[1] = 0;
         mtl_sub_begin(); state_reset();
-        id<MTL4ComputeCommandEncoder> en3 = enc_c_begin(NULL); args_dirty_all();
+        id<MTL4ComputeCommandEncoder> en3 = enc_c_begin(); args_dirty_all();
         bind_ssbo(x);
         p_bind_buf b3 = {.stage = 2, .index = 0, .addr = (uint64_t)u3, .size = 16};
         state_op(OP_BIND_UBO, &b3);
@@ -175,6 +179,85 @@ int main(void) { @autoreleasepool {
         enc_c_end(en3);
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "ub_padded rollover submission completed"); mtl_drain();
         CHECK(x[0] == 49, "GPU read the zero-padded UBO copy from the old arena");
+    }
+    // Switching graphics or compute programs preserves unaffected stages' argument blocks, and bindless pool shaders still patch on UBO-only changes while rebuilding on pool snapshot/base changes
+    {
+        id<MTLLibrary> lib4 = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct ArgsP { device uint *p [[id(0)]]; constant uint *c [[id(1)]]; const device uint64_t *pool [[id(2)]]; };\n"
+            "kernel void vp(constant ArgsP &a [[buffer(0)]]) { a.p[0] = a.c[0] + (uint)(a.pool[0] != 0); }\n"
+            "kernel void vp2(constant ArgsP &a [[buffer(0)]]) { a.p[0] = a.c[0] + 2u; }\n" options:nil error:&error];
+        CHECK(lib4 != nil, "synthetic bindless-pool shader compiles");
+        NvShader *vp = [NvShader new]; vp->stage = 2; vp->fn = [lib4 newFunctionWithName:@"vp"]; vp->rf.nb = 3; vp->rf.pool = 1; vp->rf.bindless = 1;
+        snprintf(vp->key, sizeof vp->key, "72000000000000fd_p");
+        vp->ae = [vp->fn newArgumentEncoderWithBufferIndex:0]; vp->arg_len = vp->ae.encodedLength;
+        vp->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+        vp->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        vp->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .aid = 2};
+        NvShader *vp2 = [NvShader new]; vp2->stage = 2; vp2->fn = [lib4 newFunctionWithName:@"vp2"]; vp2->rf.nb = 2;
+        snprintf(vp2->key, sizeof vp2->key, "72000000000000fc_p");
+        vp2->ae = [vp2->fn newArgumentEncoderWithBufferIndex:0]; vp2->arg_len = vp2->ae.encodedLength;
+        vp2->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+        vp2->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        prog_t p1 = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 940001}, p2 = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 940002}, pc = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 940003};
+        NvProg *np1 = [NvProg new]; np1->sh[2] = vp; serial_put(p1.serial, np1);
+        NvProg *np2 = [NvProg new]; np2->sh[2] = vp2; serial_put(p2.serial, np2);
+        NvProg *npc = [NvProg new]; npc->sh[5] = vp2; serial_put(pc.serial, npc);
+        id<MTLComputePipelineState> pvp = [g_dev newComputePipelineStateWithFunction:vp->fn error:&e];
+        id<MTLComputePipelineState> pvp2 = [g_dev newComputePipelineStateWithFunction:vp2->fn error:&e];
+        CHECK(pvp && pvp2, "bindless-pool pipelines");
+
+        // Verify SAMPP, IMGP, and TEXQUERY are also accepted by args_cbuf_only while TEXH/TEXU remain rejected
+        static const uint8_t ok_kinds[] = {NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_IMGP, NVN_RB_TEXQUERY};
+        for (size_t k = 0; k < sizeof ok_kinds / sizeof ok_kinds[0]; k++) {
+            NvShader *s = [NvShader new]; s->rf.nb = 2;
+            s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            s->rf.b[1] = (nvn_rbind){.kind = ok_kinds[k], .aid = 1};
+            CHECK(args_cbuf_only(s) == 1, "bindless pool/query kind allows CBUF-only patching");
+        }
+        static const uint8_t no_kinds[] = {NVN_RB_TEXH, NVN_RB_SAMPH, NVN_RB_TEXU, NVN_RB_IMGU, NVN_RB_IMGQ};
+        for (size_t k = 0; k < sizeof no_kinds / sizeof no_kinds[0]; k++) {
+            NvShader *s = [NvShader new]; s->rf.nb = 2;
+            s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            s->rf.b[1] = (nvn_rbind){.kind = no_kinds[k], .aid = 1};
+            CHECK(args_cbuf_only(s) == 0, "UBO-handle kind stays excluded from CBUF-only patching");
+        }
+
+        mtl_sub_begin(); state_reset();
+        id<MTL4ComputeCommandEncoder> en4 = enc_c_begin(); args_dirty_all();
+        bind_ssbo(x); bind_ubo(u1);
+        p_bind_program bp1 = {&p1, 0x1f}, bp2 = {&p2, 0x1f}, bpc = {&pc, 0x20};
+        uint64_t ep0 = enc_n(), pp0 = patch_n(), rp0 = reuse_n();
+        state_op(OP_BIND_PROGRAM, &bp1);
+        CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp encoded");
+        state_op(OP_BIND_PROGRAM, &bp2);
+        CHECK(encode_args((id<MTLCommandEncoder>)en4, vp2, 2, 0), "vp2 encoded");
+        uint64_t g0 = g_args_gen[0], g1 = g_args_gen[1], g2 = g_args_gen[2], g3 = g_args_gen[3], g4 = g_args_gen[4], g5 = g_args_gen[5];
+        state_op(OP_BIND_PROGRAM, &bpc);
+        CHECK(g_args_gen[0] == g0 && g_args_gen[1] == g1 && g_args_gen[2] == g2 && g_args_gen[3] == g3 && g_args_gen[4] == g4 && g_args_gen[5] != g5, "compute program switch dirties only stage 5");
+        state_op(OP_BIND_PROGRAM, &bp1);
+        CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp reused after program switch");
+        CHECK(enc_n() == ep0 + 2 && reuse_n() == rp0 + 1, "OP_BIND_PROGRAM switch with unchanged bindings reuses block");
+        {   // Creating a new combined program in bind_stages must not invalidate cached argument blocks via g_ser_gen
+            prog_t pf_mix = {.magic = MAGIC('P', 'R', 'O', 'G'), .serial = 940004};
+            NvProg *npf = [NvProg new]; npf->sh[1] = vp2; prog_serial_put(pf_mix.serial, npf);
+            p_bind_program bpf = {&pf_mix, 0x2};
+            uint64_t sg_m = atomic_load(&g_ser_gen), e_m = enc_n(), r_m = reuse_n();
+            state_op(OP_BIND_PROGRAM, &bpf);
+            CHECK(atomic_load(&g_ser_gen) == sg_m, "per-stage combined program creation leaves g_ser_gen unchanged");
+            CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp reused after combined program creation");
+            CHECK(enc_n() == e_m && reuse_n() == r_m + 1, "combined program creation does not flush cached argument blocks");
+            prog_serial_del(pf_mix.serial);
+        }
+        bind_ubo(u2);
+        CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp patched after UBO change");
+        CHECK(enc_n() == ep0 + 2 && patch_n() == pp0 + 1, "bindless pool shader uses patch path when only UBO changes");
+        g_psnap_gen++;
+        bind_ubo(u1);
+        CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp re-encoded after pool snapshot gen bump");
+        CHECK(enc_n() == ep0 + 3 && patch_n() == pp0 + 1, "pool snapshot bump forces full encode instead of patching");
+        enc_c_end(en4);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bindless pool patch submission completed"); mtl_drain();
+        serial_del(p1.serial); serial_del(p2.serial); serial_del(pc.serial);
     }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
