@@ -341,5 +341,46 @@ class Oodle(unittest.TestCase):
         self.assertEqual(uc.reg_read(UC_ARM64_REG_X0), 42)
 
 
+def aa_entry(fields, blobs=b''):
+    """An Apple Archive entry: AA01, header size, typed fields; blobs after the header"""
+    body = b''.join(fields)
+    return b'AA01' + struct.pack('<H', 6 + len(body)) + body + blobs
+
+
+class MacMetal(unittest.TestCase):
+    """linux/setup/metal_toolchain.py's archive readers, and xcrun's metal-tt from the macOS Metal Toolchain (linux/libexec/mac-tool)"""
+    def setUp(self): self.tmp = Path(tempfile.mkdtemp(prefix='nxn_mtc_'))
+    def tearDown(self): shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_archive_to_dmg(self):
+        sys.path.insert(0, str(LINUX / 'setup')); import metal_toolchain as mt
+        dmg = b'koly-test-image' * 100
+        p = 'AssetData/Restore/022-1.dmg'.encode()
+        inner = aa_entry([b'TYP1F', b'PATP' + struct.pack('<H', len(p)) + p, b'DATB' + struct.pack('<I', len(dmg))], dmg)
+        chunk = lzma.compress(inner, format=lzma.FORMAT_XZ)
+        payload = b'pbzx' + struct.pack('>Q', 1 << 24) + struct.pack('>QQ', len(inner), len(chunk)) + chunk
+        outer = aa_entry([b'TYP1M', b'YOP1M']) + aa_entry([b'TYP1M', b'YOP1E', b'LBLP' + struct.pack('<H', 4) + b'main', b'DATB' + struct.pack('<I', len(payload))], payload)
+        (self.tmp / 'asset.aa').write_bytes(outer)
+        got = mt.dmg_of(self.tmp / 'asset.aa', self.tmp)
+        self.assertEqual((got.name, got.read_bytes()), ('022-1.dmg', dmg))
+
+    def test_xcrun_routes_metal_tt(self):
+        tc = self.tmp / 'toolchain'
+        b = tc / 'metaltc/Metal.xctoolchain/usr/metal/32023/bin'; b.mkdir(parents=True)
+        (b / 'air-tt').write_bytes(b'\xcf\xfa\xed\xfe'); (b / 'air-pack').write_bytes(b'\xcf\xfa\xed\xfe')
+        env = dict(os.environ, NXN_TOOLCHAIN=str(tc), PATH=f'{LINUX / "bin"}:{os.environ["PATH"]}')
+        sys.path.insert(0, str(LINUX / 'lib')); import importlib, nxn
+        os.environ['NXN_TOOLCHAIN'] = str(tc); importlib.reload(nxn)
+        try:
+            self.assertEqual(nxn.mac_metal_tool('metal-tt'), (b / 'air-tt').resolve())
+            self.assertEqual(nxn.mac_metal_tool('metal-pack'), (b / 'air-pack').resolve())
+        finally:
+            os.environ.pop('NXN_TOOLCHAIN', None); importlib.reload(nxn)
+        r = run([sys.executable, LINUX / 'bin/xcrun', '-sdk', 'iphoneos', '-f', 'metal-tt'], env)
+        self.assertEqual(r.stdout.strip(), str(LINUX / 'libexec/mac-tool/metal-tt'), r.stderr)
+        r = run([sys.executable, LINUX / 'libexec/mac-tool/metal-tt', '-version'], dict(env, NXN_MACHORUN=str(self.tmp / 'none')))
+        self.assertNotEqual(r.returncode, 0); self.assertIn('machorun is missing', r.stderr)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

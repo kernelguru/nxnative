@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+# One of Apple's macOS Metal tools (metal-tt, metal-pack, ...: this file's name) from the Metal Toolchain metal_toolchain.py installed, run on Linux by linux/machorun,
+# with LLVM's libc++ as a Mach-O library; on x86_64 qemu-aarch64 runs machorun (an arm64 program), and the tools it starts run the same way (MACHORUN_QEMU).
+# The compiler's caches (air-config's queries of the translators) go into the toolchain folder, so they outlive the container (TMPDIR).
+import os, shutil, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / 'lib')); import nxn
+
+name = Path(sys.argv[0]).name
+tool = nxn.mac_metal_tool(name)
+if not tool: nxn.die(f'{name}: the macOS Metal Toolchain is not installed (the setup page, or linux/setup/metal_toolchain.py install)', 72)
+for p, what in ((nxn.MACHORUN, 'machorun'), (nxn.MACHORUN_LIBCXX, "machorun's libc++")):
+    if not p.is_file(): nxn.die(f'{name}: {what} is missing ({p})', 72)
+env = dict(os.environ)
+cmd = []
+if os.uname().machine not in ('aarch64', 'arm64'):
+    q = shutil.which('qemu-aarch64') or shutil.which('qemu-aarch64-static')
+    if not q: nxn.die(f'{name}: qemu-aarch64 is missing (it runs machorun on {os.uname().machine})', 72)
+    cmd, env['MACHORUN_QEMU'] = [q], q
+tmp = nxn.MAC_METAL.parent / 'tmp'; tmp.mkdir(parents=True, exist_ok=True)
+env['TMPDIR'] = str(tmp)
+cmd += [str(nxn.MACHORUN), '--lib', f'/usr/lib/libc++.1.dylib={nxn.MACHORUN_LIBCXX}', str(tool), *sys.argv[1:]]
+os.execve(cmd[0], cmd, env)

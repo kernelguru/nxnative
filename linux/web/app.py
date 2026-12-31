@@ -165,8 +165,8 @@ def status():
 
 @app.put('/api/setup/{kind}/{filename}')
 async def setup_upload(kind: str, filename: str, request: Request):
-    """The body is the file (streamed to disk): kind xcode (.xip), metal (installer or zip), font (.ttf), keys (prod.keys)"""
-    if kind not in ('xcode', 'metal', 'font', 'keys'): raise HTTPException(404)
+    """The body is the file (streamed to disk): kind xcode (.xip), metal (installer or zip), metaltc (the macOS Metal Toolchain's .dmg), font (.ttf), keys (prod.keys)"""
+    if kind not in ('xcode', 'metal', 'metaltc', 'font', 'keys'): raise HTTPException(404)
     filename = safe_name(Path(filename).name, 'file name')
     dst = (KEYS / 'prod.keys') if kind == 'keys' else UPLOADS / f'{kind}-{filename}'
     await receive(request, dst)
@@ -190,7 +190,7 @@ async def setup_upload(kind: str, filename: str, request: Request):
 
 @app.post('/api/setup/{step}')
 def setup_step(step: str):
-    if step not in ('wine', 'chain'): raise HTTPException(404)
+    if step not in ('wine', 'chain', 'metaltc'): raise HTTPException(404)
     return QUEUE.add(Job('setup', f'setup {step}', lambda job: job.command(setup_cmd(step), env=tool_env()))).info()
 
 
@@ -340,6 +340,8 @@ async def start_build(request: Request):
     out = IPA / f'{name}-{stamp}.ipa'
     cmd = [sys.executable, str(REPO / 'scripts/build_ipa_from_nsp.py'), str(d), '-k', str(KEYS / 'prod.keys'), '--progress', 'json', '-o', str(out)]
     flag = lambda k, opt: cmd.extend([opt, str(o[k])]) if o.get(k) not in (None, '') else None
+    if not (o.get('gpu') or '').strip() and nxsetup.status().get('mac_metal', {}).get('installed'):
+        o = dict(o, gpu=settings().get('pso_gpus') or 'g18p')   # the pipeline archive for the iPhone 17's A19 (metal-tt under machorun) once the macOS Metal Toolchain is installed
     flag('language', '-l'); flag('package', '-p'); flag('title_id', '--title-id'); flag('app_name', '--app-name'); flag('gpu', '--gpu'); flag('romfs', '--romfs')
     for k, opt in (('show_fps', '--show-fps'), ('keep_extracted', '--keep-extracted'), ('motion', '--motion'), ('shader_files', '--shader-files')):
         if o.get(k) is True: cmd.append(opt)

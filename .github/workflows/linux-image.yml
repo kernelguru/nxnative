@@ -1,6 +1,7 @@
 # The Linux builder's Docker image (linux/README.md), pushed to the GitHub Container Registry as ghcr.io/<owner>/nxnative-linux:
 #   :latest from the default branch and from linux-builder, :<branch> for every branch it builds, :sha-<commit> for each commit.
-# It holds no Apple file (the player installs those into the /data volume), so the image can be shared like the repository.
+# It holds no Apple file (the player installs those into the /data volume), so the image can be shared like the repository. It does carry where Apple serves its
+# Metal Toolchain and that download's key (linux/metal-toolchain.json, as a Mac's software update catalog gives them), so the container can fetch it from Apple.
 name: linux-image
 
 on:
@@ -73,8 +74,35 @@ jobs:
           path: linux/prebuilt/
           retention-days: 7
 
+  mac-assets:
+    # For metal-tt on Linux (linux/machorun): LLVM's libc++ as a Mach-O library (cached by its version) and where Apple serves the current Metal Toolchain (linux/setup/metal_pointer.py).
+    # Optional: without them the image has no pipeline archive step and the device builds its pipelines on its first start
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: /tmp/mac-assets/libc++.1.dylib
+          key: machorun-libcxx-${{ hashFiles('linux/machorun/build_libcxx.sh') }}
+      - name: LLVM's libc++ for machorun
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: sh linux/machorun/build_libcxx.sh /tmp/mac-assets
+      - name: Where Apple serves the Metal Toolchain
+        run: |
+          xcodebuild -downloadComponent MetalToolchain > /dev/null 2>&1 || true
+          python3 linux/setup/metal_pointer.py /tmp/mac-assets/metal-toolchain.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-assets
+          path: /tmp/mac-assets/
+          retention-days: 7
+
   image:
-    needs: [prep, swift]
+    needs: [prep, swift, mac-assets]
     if: ${{ !cancelled() && needs.prep.result == 'success' && (needs.swift.result == 'success' || needs.swift.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -90,6 +118,17 @@ jobs:
         with:
           name: swift-prebuilt
           path: linux/prebuilt/
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: mac-assets
+          path: /tmp/mac-assets/
+      - name: The macOS assets for metal-tt (optional)
+        run: |
+          if [ -f /tmp/mac-assets/libc++.1.dylib ] && [ -f /tmp/mac-assets/metal-toolchain.json ]; then
+            mkdir -p linux/machorun/prebuilt && cp /tmp/mac-assets/libc++.1.dylib linux/machorun/prebuilt/ && cp /tmp/mac-assets/metal-toolchain.json linux/metal-toolchain.json
+            python3 -c 'import json; j = json.load(open("linux/metal-toolchain.json")); print("Metal Toolchain", j["build"], j["size"])'
+          else echo "::warning::no macOS assets: the image builds no pipeline archive"; fi
       - name: Check the prebuilt Swift object against this checkout
         run: |
           cat linux/prebuilt/DmIOS-swift.json

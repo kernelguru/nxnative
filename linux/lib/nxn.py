@@ -19,6 +19,9 @@ FONTS = TOOLCHAIN / 'fonts'
 XCTC = DEVELOPER / 'Toolchains/XcodeDefault.xctoolchain'
 LINUX = Path(__file__).resolve().parent.parent          # linux/ in the repository
 REPO = LINUX.parent
+MAC_METAL = TOOLCHAIN / 'metaltc/Metal.xctoolchain'      # Apple's Metal Toolchain for macOS (linux/setup/metal_toolchain.py), run by machorun
+MACHORUN = Path(os.environ.get('NXN_MACHORUN', '/opt/machorun/machorun'))   # linux/machorun, an arm64 Linux program (qemu-aarch64 runs it on x86_64)
+MACHORUN_LIBCXX = Path(os.environ.get('NXN_MACHORUN_LIBCXX', '/opt/machorun/libc++.1.dylib'))   # LLVM's libc++ as a Mach-O library, in place of macOS's
 
 SDKS = {   # xcrun's SDK names → (platform folder, SDK folder name prefix, clang OS name, AIR OS name)
     'iphoneos': ('iPhoneOS.platform', 'iPhoneOS', 'ios', 'ios'),
@@ -168,3 +171,16 @@ def llvm(tool):
 def die(msg, code=1):
     print(f'[RED] {msg}', file=sys.stderr)
     sys.exit(code)
+
+
+def mac_metal_tool(name):
+    """The macOS Metal Toolchain's program for a tool name (metal-tt → bin/air-tt), or None when the toolchain is not installed"""
+    root = MAC_METAL / 'usr/metal'
+    if not root.is_dir(): return None
+    cur = root / 'current'
+    vs = [cur] if (cur / 'bin').is_dir() else sorted((p for p in root.iterdir() if (p / 'bin').is_dir()), key=lambda p: [int(x) if x.isdigit() else 0 for x in p.name.split('.')])
+    if not vs: return None
+    b = vs[-1] / 'bin'
+    for n in (name, name.replace('metal-', 'air-', 1)):
+        if (b / n).exists(): return (b / n).resolve()
+    return None

@@ -5,6 +5,8 @@
   setup.py metal <installer|zip|dir>  Apple's Metal Developer Tools for Windows, run under Wine: a folder holding metal.exe, a .zip of one (C:\\Program Files\\Metal Developer Tools
                                       zipped on a Windows PC), or the installer (.exe / .msi), unpacked with 7-Zip or, failing that, run silently in Wine
   setup.py fonts <file.ttf>...        the shared-font sources: Arial Unicode.ttf and Arial Rounded Bold.ttf from a Mac (/System/Library/Fonts/Supplemental)
+  setup.py metaltc [<file.dmg|.aar>]  optional: Apple's Metal Toolchain for macOS, for the iPhone's pipeline archive (metal-tt under linux/machorun): downloaded from Apple by the
+                                      address the image carries (linux/metal-toolchain.json), or from the .dmg a Mac downloaded (metal_toolchain.py)
   setup.py wine                       creates the Wine prefix (setup.py metal adds the Visual C++ runtime with winetricks when the tools do not start without it)
   setup.py chain [--if-needed]        the lock file of the translation chain and its header again for this checkout's Linux-built tools and the installed Metal compiler;
                                       --if-needed: the ones kept in the volume when they fit these tools (the container's start), written only otherwise
@@ -280,6 +282,8 @@ def status():
     for name in ('clang', 'ld64.lld', 'swiftc', 'ldid', 'zstd', 'glslangValidator', 'make'):
         try: s['tools'][name] = bool(nxn.llvm(name)) if name in ('clang', 'ld64.lld') else bool(nxn.which(name))
         except nxn.Missing: s['tools'][name] = False
+    import metal_toolchain
+    s['mac_metal'] = metal_toolchain.status()   # optional: the iPhone's pipeline archive (metal-tt); without it the device builds the bases on its first start
     s['chain'] = chain_current()
     s['chain_running'] = chain_running()
     s['ready'] = bool(s['xcode']['ios_sdk'] and not s['xcode']['broken'] and s['xcode']['swift_libs'] and s['metal']['installed'] and all(s['tools'][t] for t in ('dmsh_xlate', 'nx_extract', 'spirv-cross', 'clang', 'ld64.lld', 'swiftc')) and s['chain'])
@@ -294,6 +298,9 @@ def main(a):
     elif cmd == 'metal' and len(a) == 2: install_metal(a[1])
     elif cmd == 'fonts' and len(a) >= 2: install_fonts(a[1:])
     elif cmd == 'wine': wine_init()
+    elif cmd == 'metaltc':
+        import metal_toolchain
+        return metal_toolchain.install({'--from': a[1]} if len(a) == 2 else {})
     elif cmd == 'chain' and a[1:] == ['--if-needed']: chain_if_needed()
     elif cmd == 'chain': chain()
     elif cmd == 'status':
@@ -306,6 +313,8 @@ def main(a):
             say(f'Metal tools: {", ".join(s["metal"]["tools"]) or "missing"}; Wine prefix: {"ready" if s["metal"]["prefix"] else "not created"}')
             for k, f in s['fonts'].items(): say(f'font {k}: {f["path"] or "missing"}{"" if f["own"] else " (a stand-in: shared fonts look different from Apple\'s Arial)"}')
             say('tools: ' + ', '.join(f'{k} {"ok" if v else "MISSING"}' for k, v in s['tools'].items()))
+            mm = s['mac_metal']
+            say(f'macOS Metal Toolchain (pipeline archive): {mm["path"] if mm["installed"] else "not installed (optional: setup.py metaltc)"}')
             say(f'translation chain lock for this checkout: {"current" if s["chain"] else "being written" if s["chain_running"] else "not written (setup.py chain)"}')
             say('ready to build' if s['ready'] else 'not ready')
         return 0 if s['ready'] else 1

@@ -57,6 +57,13 @@
       <button class="s" onclick="post('/api/setup/chain').then(refresh)">Write chain lock</button></div>
   </div>
   <div class="card">
+    <h3>Optional · Metal Toolchain for macOS (pipeline archive)</h3>
+    <p class="dim">With it, metal-tt builds the iPhone's pipeline archive here (under machorun, about 2.3 GB): the game then starts without the long pipeline build and without heating the phone.
+      Downloaded from Apple, or the .dmg a Mac downloaded (<code>/System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/…/AssetData/Restore/*.dmg</code>).</p>
+    <div class="row"><button class="s" onclick="post('/api/setup/metaltc').then(refresh)">Download from Apple</button>
+      <label class="b">or choose the .dmg<input type="file" accept=".dmg,.aar" data-setup="metaltc"></label><span class="up" id="up-metaltc"></span></div>
+  </div>
+  <div class="card">
     <h3>3 · Keys and fonts</h3>
     <div class="row"><label class="b">prod.keys<input type="file" data-setup="keys"></label><span class="up" id="up-keys"></span>
       <span class="dim">Stored with mode 600, never shown or logged.</span></div>
@@ -98,7 +105,7 @@
     <div class="row"><label><input type="checkbox" id="b_fps"> frame-rate counter</label>
       <label><input type="checkbox" id="b_keep" checked> keep extracted files (faster next build)</label>
       <label><input type="checkbox" id="b_shfiles"> shader library as files (AltServer)</label>
-      <input type="text" id="b_gpu" placeholder="--gpu (empty: profile default, none: no archive)" style="min-width:300px"></div>
+      <input type="text" id="b_gpu" placeholder="--gpu (empty: g18p with the macOS Metal Toolchain, else none; none: no archive)" style="min-width:300px"></div>
     <div class="row"><button class="b" onclick="build()">Build IPA</button><span id="bnote" class="dim"></span></div>
   </div>
   <div class="card"><h3>Jobs</h3><table><tbody id="jl"></tbody></table></div>
@@ -135,6 +142,7 @@ async function refresh() {
       y(s.xcode.swift_libs, 'Swift libraries of the Xcode toolchain'), y(s.metal.installed, `Metal tools: ${esc(s.metal.tools.join(', '))||'missing'}`),
       y(s.metal.prefix, 'Wine prefix'), (s.chain_running ? '<span class="warn">…</span> translation chain lock: being written' : y(s.chain, 'translation chain lock for these tools')), y(s.keys, 'prod.keys'),
       y(s.fonts.std.own && s.fonts.letters.own, 'Apple fonts' + (s.fonts.std.own ? '' : ' (stand-ins in use)')),
+      (s.mac_metal && s.mac_metal.installed ? y(true, `Metal Toolchain for macOS ${esc(s.mac_metal.version||'')}: pipeline archive for ${'g18p'} by default`) : '<span class="dim">○ Metal Toolchain for macOS: not installed (optional; the device builds its pipelines on the first start)</span>'),
       y(Object.values(s.tools).every(Boolean), 'tools: ' + Object.entries(s.tools).map(([k,v]) => v ? k : `<b class="bad">${k}</b>`).join(', '))].join('<br>') } catch (e) { $('#st').textContent = e }
   const t = location.hash.slice(1) || 'setup';
   if (t === 'setup') { const c = await api('/api/settings'); for (const k of ['romm_url','romm_user','ipa_export','dav_url']) $('#'+k).value = c[k];

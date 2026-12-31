@@ -21,3 +21,7 @@ dm/games/*/cb_extent.tsv
 /coverage.json
 # Switch keys: never commit
 *.keys
+
+# built in CI (linux-image.yml mac-assets), not committed
+linux/machorun/prebuilt/
+linux/metal-toolchain.json

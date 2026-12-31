@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # xcrun for the Linux build (linux/README.md): what the repository's scripts ask of xcrun, answered from the toolchain folder linux/setup/setup.py fills.
 #   xcrun [-sdk <sdk>] --show-sdk-path | --show-sdk-version | --show-sdk-build-version | --show-sdk-platform-path
-#   xcrun [-sdk <sdk>] -f | --find <tool>     the path of the tool (Metal tools: their Wine wrapper in linux/libexec/metal)
+#   xcrun [-sdk <sdk>] -f | --find <tool>     the path of the tool (Metal tools: their Wine wrapper in linux/libexec/metal; metal-tt and metal-pack from the macOS
+#                                              Metal Toolchain under machorun, linux/libexec/mac-tool, once metal_toolchain.py installed it)
 #   xcrun [-sdk <sdk>] <tool> <arguments>     runs it: Metal tools under Wine (linux/libexec/wine-tool), clang / swiftc / ld for the SDK, other LLVM tools as they are
 import os, sys
 from pathlib import Path
@@ -13,7 +14,11 @@ LLVM = {'ar': 'llvm-ar', 'nm': 'llvm-nm', 'lipo': 'llvm-lipo', 'otool': 'llvm-ot
 CLANG = {'clang', 'clang++', 'cc', 'c++', 'gcc', 'g++'}
 
 
+MAC_TOOLS = nxn.LINUX / 'libexec/mac-tool'
+
+
 def tool_path(sdk, tool):
+    if (MAC_TOOLS / tool).exists() and nxn.mac_metal_tool(tool): return MAC_TOOLS / tool   # macOS's Metal Toolchain under machorun: metal-tt, and the metal-pack that merges its archives
     if (METAL_DIR / tool).exists(): return METAL_DIR / tool
     if tool in CLANG or tool == 'swiftc' or tool == 'swift': return nxn.LINUX / 'libexec/darwin-cc' if tool != 'swiftc' else nxn.LINUX / 'libexec/darwin-swiftc'
     return Path(nxn.llvm(LLVM.get(tool, tool)))
