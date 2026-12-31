@@ -704,7 +704,28 @@ static void s_abort(void) { die("the program called abort()"); }
 static void s_reason(uint32_t space, uint64_t code, const char *reason, uint64_t flags) { (void)flags; die("the program gave up: %s (%u, %llu)", reason ? reason : "?", space, (unsigned long long)code); }
 static void s_payload(uint32_t space, uint64_t code, void *p, uint32_t n, const char *reason, uint64_t flags) { (void)p; (void)n; s_reason(space, code, reason, flags); }
 static void s_stack(void) { die("the program's stack was overwritten"); }
-static int s_cxa_atexit(void (*f)(void *), void *a, void *d) { (void)f; (void)a; (void)d; return 0; } /* the process ends anyway */
+/* C++ destructors of static objects, run at exit in reverse order: LLVM flushes its buffered output (outs()) in one */
+static struct { void (*f)(void *); void *a; } *exits;
+static size_t exit_count, exit_room;
+static pthread_mutex_t exit_lock = PTHREAD_MUTEX_INITIALIZER;
+static void run_exits(void) {
+    for (;;) {
+        pthread_mutex_lock(&exit_lock);
+        if (!exit_count) { pthread_mutex_unlock(&exit_lock); return; }
+        void (*f)(void *) = exits[--exit_count].f; void *a = exits[exit_count].a;
+        pthread_mutex_unlock(&exit_lock);
+        f(a);
+    }
+}
+static int s_cxa_atexit(void (*f)(void *), void *a, void *d) {
+    (void)d;
+    pthread_mutex_lock(&exit_lock);
+    if (!exits) atexit(run_exits);
+    if (exit_count == exit_room) { exit_room = exit_room ? 2 * exit_room : 256; exits = realloc(exits, exit_room * sizeof *exits); }
+    exits[exit_count].f = PLAIN(f); exits[exit_count++].a = a;
+    pthread_mutex_unlock(&exit_lock);
+    return 0;
+}
 static int s_atexit(void (*f)(void)) { return atexit(PLAIN(f)); }
 static void s_qsort(void *b, size_t n, size_t s, int (*f)(const void *, const void *)) { qsort(b, n, s, PLAIN(f)); }
 static void *s_bsearch(const void *k, const void *b, size_t n, size_t s, int (*f)(const void *, const void *)) { return bsearch(k, b, n, s, PLAIN(f)); }
