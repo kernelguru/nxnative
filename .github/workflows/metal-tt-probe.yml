@@ -45,10 +45,14 @@ jobs:
           gcc -O2 -pthread -o /tmp/machorun probe/machorun/machorun.c probe/machorun/darwin.c -lm
           (cd probe/apfs-tool && sh fetch-apfs.sh > /dev/null && cargo build -q --release --locked) && cp probe/apfs-tool/target/release/apfs-tool /tmp/
       - name: Download and unpack the Metal Toolchain
+        env:
+          AEA_KEY: ${{ needs.where.outputs.key }}
+          MALUM_LZFSE_SO: /usr/lib/aarch64-linux-gnu/liblzfse.so.1
         run: |
+          echo "::add-mask::$AEA_KEY"
           mkdir -p /tmp/mt && cd /tmp/mt
           curl -sSfL -o asset.aar "${{ needs.where.outputs.url }}"
-          AEA_KEY='${{ needs.where.outputs.key }}' python3 $GITHUB_WORKSPACE/probe/aea_asset.py decrypt asset.aar asset.aa; rm asset.aar
+          python3 $GITHUB_WORKSPACE/probe/aea_asset.py decrypt asset.aar asset.aa; rm asset.aar
           python3 $GITHUB_WORKSPACE/probe/aea_asset.py list asset.aa | awk '$3 > 1000000 || NR < 30'
           D=$(python3 $GITHUB_WORKSPACE/probe/aea_asset.py list asset.aa | awk '$2 ~ /\.dmg$/ {print $2; exit}'); echo "dmg: $D"
           python3 $GITHUB_WORKSPACE/probe/aea_asset.py get asset.aa "$D" a; rm asset.aa
