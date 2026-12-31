@@ -42,6 +42,8 @@ jobs:
         run: |
           mkdir -p /tmp/mt && cd /tmp/mt
           curl -sSfL -o asset.zip "${{ needs.where.outputs.url }}"; ls -la; file asset.zip
+          echo "=== head"; head -c 256 asset.zip | xxd | head -16; echo "=== at 64K"; dd if=asset.zip bs=1 skip=65536 count=64 2>/dev/null | xxd
+          exit 1
           unzip -q asset.zip -d a || 7z x -y -oa asset.zip > /dev/null
           D=$(find a -name '*.dmg' | head -1); file "$D"; ls -la "$D"
           dmg2img -s "$D" img.raw > /dev/null 2>&1 || cp "$D" img.raw
