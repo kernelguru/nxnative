@@ -446,6 +446,7 @@ static int s_getaddrinfo(const char *h, const char *s, const void *hints, void *
 
 extern char __divti3[], __udivti3[];   /* 128-bit division, from libgcc */
 static int s_sysctl(int *name, unsigned n, void *old, size_t *oldlen, void *new_, size_t newlen) { (void)name; (void)n; (void)old; (void)oldlen; (void)new_; (void)newlen; errno = ENOENT; return -1; }
+void machorun_tlv_thunk(void);
 static double s_exp10(double x) { return exp10(x); }
 
 static const struct { const char *name; void *value; } more[] = {
@@ -474,6 +475,7 @@ static const struct { const char *name; void *value; } more[] = {
     R("pthread_rwlock_tryrdlock", rw_tryrdlock), R("pthread_rwlock_trywrlock", rw_trywrlock), R("pthread_rwlock_unlock", rw_unlock),
     R("pthread_mach_thread_np", s_mach_thread_np), R("pthread_key_delete", s_key_delete), R("__ulock_wait", s_ulock_wait), R("__ulock_wake", s_ulock_wake),
     /* the loader */
+    R("_tlv_bootstrap", machorun_tlv_thunk),
     R("dlopen", machorun_dlopen), R("dlsym", machorun_dlsym), R("dlerror", machorun_dlerror), R("dladdr", machorun_dladdr), R("dlclose", s_dlclose),
     R("dlopen_preflight", s_dlopen_preflight), R("_dyld_find_unwind_sections", machorun_unwind_sections), R("_dyld_register_func_for_remove_image", s_register_remove),
     R("_dyld_register_func_for_add_image", s_register_remove), R("_NSGetExecutablePath", s_NSGetExecutablePath), R("_NSGetEnviron", s_NSGetEnviron),
