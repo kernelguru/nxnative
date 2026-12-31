@@ -1,0 +1,15 @@
+Read sealed volumes whatever their role. Apple's cryptexes (SystemOS, AppOS) are sealed as well, but aren't
+System volumes. The integrity metadata and the file extent tree are still required, and every hash is checked.
+
+--- a/crates/apfuse-core/src/volume.rs
++++ b/crates/apfuse-core/src/volume.rs
+@@ -395,8 +395,7 @@
+ 
+     pub fn valid_seal_layout(&self) -> bool {
+         if self.is_sealed() {
+-            self.role() == VolumeRole::SYSTEM
+-                && self.integrity_meta_oid.get() != 0
++            self.integrity_meta_oid.get() != 0
+                 && self.fext_tree_oid.get() != 0
+         } else {
+             self.integrity_meta_oid.get() == 0 && self.fext_tree_oid.get() == 0

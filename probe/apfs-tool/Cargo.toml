@@ -1,0 +1,17 @@
+[package]
+name = "apfs-tool"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+apfuse-core = { path = "apfs/crates/apfuse-core", features = ["std"] }
+apfuse-fs = { path = "apfs/crates/apfuse-fs", features = ["std"] }
+flate2 = "1"
+
+[profile.release]
+debug = 0
+
+# The library has a workspace of its own.
+[workspace]
+exclude = ["apfs"]

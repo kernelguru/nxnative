@@ -1,0 +1,218 @@
+Read files that are compressed with LZBITMAP (kinds 13 and 14). Apple's Rosetta cryptex uses it. The decoder is a port of
+libzbitmap, https://github.com/eafer/libzbitmap, MIT license.
+
+diff --git a/crates/apfuse-compress/src/decoder.rs b/crates/apfuse-compress/src/decoder.rs
+index 540f8e7..d208e4e 100644
+--- a/crates/apfuse-compress/src/decoder.rs
++++ b/crates/apfuse-compress/src/decoder.rs
+@@ -7,6 +7,8 @@ pub mod inflate;
+ pub mod lzfse;
+ #[path = "lzvn.rs"]
+ pub mod lzvn;
++#[path = "zbitmap.rs"]
++pub mod zbitmap;
+ 
+ /// Why a stream could not be decompressed.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/crates/apfuse-compress/src/format.rs b/crates/apfuse-compress/src/format.rs
+index 8886ece..835d706 100644
+--- a/crates/apfuse-compress/src/format.rs
++++ b/crates/apfuse-compress/src/format.rs
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT OR GPL-2.0-only
+ //! decmpfs headers, chunk indexes, and exact-size expansion.
+-use super::{Error, Result, inflate, lzfse, lzvn};
++use super::{Error, Result, inflate, lzfse, lzvn, zbitmap};
+ 
+ pub const CHUNK: usize = 65536;
+ pub const HEADER_LEN: usize = 16;
+@@ -60,7 +60,7 @@ impl Compressed {
+         self.kind
+     }
+     pub fn readable(&self) -> bool {
+-        matches!(self.kind, 1 | 3 | 4 | 7 | 8 | 9 | 11 | 12)
++        matches!(self.kind, 1 | 3 | 4 | 7 | 8 | 9 | 11 | 12 | 13 | 14)
+     }
+     pub fn in_fork(&self) -> bool {
+         matches!(self.kind, 4 | 8 | 10 | 12 | 14)
+@@ -82,6 +82,7 @@ impl Compressed {
+             (7, Some(0xcc)) => src.len() == out.len() + 1,
+             (1 | 9, Some(0xcc)) => src.len() != out.len(),
+             (11 | 12, Some(0xff)) => true,
++            (13 | 14, Some(b)) => b & 0x0f == 0x0f,
+             _ => false,
+         };
+         if stored {
+@@ -99,6 +100,7 @@ impl Compressed {
+             }
+             3 | 4 => inflate::zlib_with(src, out, &mut ws.inflate)?,
+             7 | 8 => lzvn::decompress(src, out)?,
++            13 | 14 => zbitmap::decompress(src, out)?,
+             11 | 12 => lzfse::decompress_with(src, out, &mut ws.lzfse)?,
+             _ => {
+                 return Err(Error::Malformed(
+@@ -146,7 +148,7 @@ impl Layout {
+     ) -> core::result::Result<Self, ForkError<E>> {
+         let entries = c.size.div_ceil(CHUNK as u64);
+         match c.kind {
+-            8 | 12 => {
++            8 | 12 | 14 => {
+                 let first = (entries + 1) * 4;
+                 if first > u32::MAX.into() || first + entries > held {
+                     return Err(Invalid("flat chunk table exceeds resource fork"));
+@@ -262,7 +264,7 @@ pub fn dedicated_fork<E>(
+ ) -> core::result::Result<bool, ForkError<E>> {
+     match c.kind {
+         4 => Ok(Layout::open(c, held, &mut read)?.dedicated),
+-        8 | 12 => Ok(true),
++        8 | 12 | 14 => Ok(true),
+         _ => Ok(false),
+     }
+ }
+diff --git a/crates/apfuse-compress/src/zbitmap.rs b/crates/apfuse-compress/src/zbitmap.rs
+new file mode 100644
+index 0000000..d98d349
+--- /dev/null
++++ b/crates/apfuse-compress/src/zbitmap.rs
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: MIT
++//! LZBITMAP, after libzbitmap (https://github.com/eafer/libzbitmap), Copyright (C) 2022 Corellium LLC,
++//! author Ernesto A. Fernandez.
++//!
++//! A stream is a magic number and chunks of up to 32 KiB. Each step of a chunk makes eight bytes, and a bitmap says which
++//! of them are literals. The others repeat what is `period` bytes back.
++use super::{Error, Result};
++
++const MAGIC: &[u8] = b"ZBM\x09";
++const MAX_CHUNK: usize = 0x8000;
++
++fn u24(b: &[u8], at: usize) -> usize {
++    b[at] as usize | (b[at + 1] as usize) << 8 | (b[at + 2] as usize) << 16
++}
++
++struct Nibbles<'a> {
++    bytes: &'a [u8],
++    at: usize,
++}
++impl Nibbles<'_> {
++    fn next(&mut self) -> Result<u8> {
++        let byte = *self.bytes.get(self.at / 2).ok_or(Error::Truncated)?;
++        let value = if self.at % 2 == 0 { byte & 15 } else { byte >> 4 };
++        self.at += 1;
++        Ok(value)
++    }
++}
++
++fn take(chunk: &[u8], at: &mut usize) -> Result<u8> {
++    let byte = *chunk.get(*at).ok_or(Error::Truncated)?;
++    *at += 1;
++    Ok(byte)
++}
++
++fn chunk(chunk: &[u8], out: &mut [u8], start: usize, end: usize) -> Result<()> {
++    if chunk.len() < 17 {
++        return Err(Error::Truncated);
++    }
++    let (mut data, mut periods, mut bitmaps, steps) = (15, u24(chunk, 6), u24(chunk, 9), u24(chunk, 12));
++    if periods >= chunk.len() || bitmaps >= chunk.len() || steps >= chunk.len() {
++        return Err(Error::Malformed("lzbitmap offset outside the chunk"));
++    }
++    let mut steps = Nibbles { bytes: &chunk[steps..], at: 0 };
++    // The last 17 bytes: twelve common bitmaps with the size of the period that goes with them, ten bits each.
++    let tail = &chunk[chunk.len() - 17..];
++    let mut table = [(0u8, 0u8); 12];
++    for (i, entry) in table.iter_mut().enumerate() {
++        let bit = i * 10;
++        let mut word = [0; 4];
++        let n = (tail.len() - bit / 8).min(4);
++        word[..n].copy_from_slice(&tail[bit / 8..bit / 8 + n]);
++        let word = u32::from_le_bytes(word) >> (bit % 8);
++        *entry = (word as u8, (word >> 8 & 3) as u8);
++        if entry.1 > 2 {
++            return Err(Error::Malformed("bad lzbitmap period size"));
++        }
++    }
++
++    let (mut at, mut period) = (start, 8usize);
++    while at < end {
++        let kind = steps.next()?;
++        if kind == 15 {
++            return Err(Error::Malformed("bad lzbitmap step"));
++        }
++        let mut repeat = 1;
++        if end - at > 8 {
++            if steps.next()? == 15 {
++                repeat = 4;
++                loop {
++                    let more = steps.next()?;
++                    repeat += more as usize;
++                    if more != 15 {
++                        break;
++                    }
++                }
++            } else {
++                steps.at -= 1;
++            }
++        }
++        // Repetitions past the end of the chunk make nothing, but would still read their bytes.
++        for _ in 0..repeat {
++            let (bitmap, size) = if kind > 2 {
++                table[kind as usize - 3]
++            } else {
++                (take(chunk, &mut bitmaps)?, kind)
++            };
++            if size > 0 {
++                period = take(chunk, &mut periods)? as usize;
++                if size > 1 {
++                    period |= (take(chunk, &mut periods)? as usize) << 8;
++                }
++            }
++            if period == 0 {
++                return Err(Error::Malformed("invalid match distance"));
++            }
++            for bit in 0..8 {
++                if at == end {
++                    break;
++                }
++                out[at] = if bitmap >> bit & 1 == 1 {
++                    take(chunk, &mut data)?
++                } else {
++                    out[at.checked_sub(period).ok_or(Error::Malformed("invalid match distance"))?]
++                };
++                at += 1;
++            }
++        }
++    }
++    Ok(())
++}
++
++pub fn decompress(src: &[u8], out: &mut [u8]) -> Result<usize> {
++    let mut src = src.strip_prefix(MAGIC).ok_or(Error::Malformed("no lzbitmap magic"))?;
++    let mut at = 0;
++    loop {
++        if src.len() < 6 {
++            return Err(Error::Truncated);
++        }
++        let (len, plain) = (u24(src, 0), u24(src, 3));
++        if len < 6 || len > src.len() {
++            return Err(Error::Truncated);
++        }
++        if plain == 0 {
++            return Ok(at); // the last chunk
++        }
++        if plain > MAX_CHUNK {
++            return Err(Error::Malformed("lzbitmap chunk is too large"));
++        }
++        let end = at + plain;
++        if end > out.len() {
++            return Err(Error::TooLong);
++        }
++        if len == plain + 6 {
++            out[at..end].copy_from_slice(&src[6..len]);
++        } else {
++            chunk(&src[..len], out, at, end)?;
++        }
++        at = end;
++        src = &src[len..];
++    }
++}

@@ -1,4 +1,5 @@
-# One-off probe for running metal-tt (air-tt) with malum-linux-builder's machorun on Linux. Only text leaves the runner, no Apple file.
+# One-off probe: Apple's metal-tt (air-tt) under malum-linux-builder's machorun on aarch64 Linux. The Metal Toolchain is
+# downloaded from Apple on each runner and never stored; only text leaves the runners.
 name: metal-tt probe
 on:
   push:
@@ -7,10 +8,60 @@ jobs:
   where:
     runs-on: macos-26-intel
     timeout-minutes: 30
+    outputs:
+      url: ${{ steps.u.outputs.url }}
     steps:
-      - name: Where the Metal Toolchain comes from
+      - id: u
+        name: The Metal Toolchain asset's URL
         run: |
-          xcodebuild -downloadComponent MetalToolchain -verbose 2>&1 | grep -i -E "http|url|asset|download|\.dmg|\.aar|cryptex|mesu" | head -40
-          echo "=== DVTDownloads"; find ~/Library/Developer/DVTDownloads -maxdepth 3 -exec ls -lad {} + 2>/dev/null | grep -v '/mounts/[0-9a-f]*/' | head -40
-          echo "=== mounts"; mount | grep -i metal; hdiutil info 2>/dev/null | grep -E "image-path|/dev/disk|Metal" | head
-          echo "=== asset catalogs"; find /System/Library/AssetsV2 /private/var/MobileAsset -maxdepth 3 -iname '*metal*' 2>/dev/null | head
+          xcodebuild -downloadComponent MetalToolchain > /dev/null 2>&1 || true
+          X=/System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/com_apple_MobileAsset_MetalToolchain.xml
+          python3 - "$X" >> "$GITHUB_OUTPUT" <<'PY'
+          import plistlib, sys
+          d = plistlib.load(open(sys.argv[1], 'rb'))
+          for a in d.get('Assets', []):
+              print(a.get('__BaseURL'), a.get('__RelativePath'), a.get('Build'), a.get('_DownloadSize'), file=sys.stderr)
+          a = d['Assets'][0]
+          print('url=' + a['__BaseURL'].rstrip('/') + '/' + a['__RelativePath'])
+          PY
+          cat "$GITHUB_OUTPUT"
+  linux:
+    needs: where
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq dmg2img p7zip-full > /dev/null
+          gcc -O2 -pthread -o /tmp/machorun probe/machorun/machorun.c probe/machorun/darwin.c -lm
+          (cd probe/apfs-tool && sh fetch-apfs.sh > /dev/null && cargo build -q --release --locked) && cp probe/apfs-tool/target/release/apfs-tool /tmp/
+      - name: Download and unpack the Metal Toolchain
+        run: |
+          mkdir -p /tmp/mt && cd /tmp/mt
+          curl -sSfL -o asset.zip "${{ needs.where.outputs.url }}"; ls -la; file asset.zip
+          unzip -q asset.zip -d a || 7z x -y -oa asset.zip > /dev/null
+          D=$(find a -name '*.dmg' | head -1); file "$D"; ls -la "$D"
+          dmg2img -s "$D" img.raw > /dev/null 2>&1 || cp "$D" img.raw
+          /tmp/apfs-tool info img.raw 2>&1 | head
+          P=; for p in "" @1 @2; do /tmp/apfs-tool ls "img.raw$p:first:/" > /dev/null 2>&1 && { P=$p; break; }; done; echo "part: $P"
+          /tmp/apfs-tool ls "img.raw$P:first:/"
+          V=Metal.xctoolchain/usr/metal/32023
+          mkdir -p tc/bin tc/lib
+          /tmp/apfs-tool get "img.raw$P:first:/$V/bin/air-tt" tc/bin/air-tt
+          for l in libapplegpu24-nt.dylib libapplegpu-nt.dylib; do /tmp/apfs-tool get "img.raw$P:first:/$V/lib/$l" tc/lib/$l; done
+          echo "=== lib/applegpu-nt"; /tmp/apfs-tool ls "img.raw$P:first:/$V/lib/applegpu-nt" | head -50
+          ls -la tc/bin tc/lib; rm -rf asset.zip img.raw a
+      - name: air-tt under machorun
+        run: |
+          cd /tmp/mt/tc
+          echo "=== imports air-tt"; /tmp/machorun --imports bin/air-tt 2>&1 | tail -80 || true
+          L=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/metal/32023/lib
+          echo "=== imports with the backend"; /tmp/machorun --lib $L/libapplegpu24-nt.dylib=lib/libapplegpu24-nt.dylib --imports bin/air-tt > imp.txt 2>&1 || true
+          grep -c MISSING imp.txt || true; grep MISSING imp.txt | head -400
+          echo "=== run"; timeout 60 /tmp/machorun bin/air-tt 2>&1 | tail -20 || true
+      - name: Remove the toolchain
+        if: always()
+        run: rm -rf /tmp/mt
