@@ -39,6 +39,13 @@
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <archive.h>
+#include <archive_entry.h>
+#include <bzlib.h>
+#include <openssl/bn.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/obj_mac.h>
 
 #define PLAIN(f) ((__typeof__(f))((uint64_t)(f) & 0xffffffffffffull))
 int v_snprintf(char *s, size_t n, const char *f, const uint64_t *a);
@@ -447,6 +454,73 @@ static int s_getaddrinfo(const char *h, const char *s, const void *hints, void *
 extern char __divti3[], __udivti3[];   /* 128-bit division, from libgcc */
 static int s_sysctl(int *name, unsigned n, void *old, size_t *oldlen, void *new_, size_t newlen) { (void)name; (void)n; (void)old; (void)oldlen; (void)new_; (void)newlen; errno = ENOENT; return -1; }
 void machorun_tlv_thunk(void);
+
+/* setjmp / longjmp: a jmp_buf is 192 bytes on macOS, too few for Linux's; this keeps x19-x30, sp and d8-d15 */
+int s_setjmp(void *); void s_longjmp(void *, int);
+asm(".text\n.global s_setjmp\n.type s_setjmp, %function\ns_setjmp:\n"
+    " stp x19, x20, [x0]\n stp x21, x22, [x0, #16]\n stp x23, x24, [x0, #32]\n stp x25, x26, [x0, #48]\n stp x27, x28, [x0, #64]\n stp x29, x30, [x0, #80]\n"
+    " mov x9, sp\n str x9, [x0, #96]\n stp d8, d9, [x0, #104]\n stp d10, d11, [x0, #120]\n stp d12, d13, [x0, #136]\n stp d14, d15, [x0, #152]\n mov w0, #0\n ret\n"
+    ".global s_longjmp\n.type s_longjmp, %function\ns_longjmp:\n"
+    " ldp x19, x20, [x0]\n ldp x21, x22, [x0, #16]\n ldp x23, x24, [x0, #32]\n ldp x25, x26, [x0, #48]\n ldp x27, x28, [x0, #64]\n ldp x29, x30, [x0, #80]\n"
+    " ldr x9, [x0, #96]\n mov sp, x9\n ldp d8, d9, [x0, #104]\n ldp d10, d11, [x0, #120]\n ldp d12, d13, [x0, #136]\n ldp d14, d15, [x0, #152]\n"
+    " cmp w1, #0\n csinc w0, w1, wzr, ne\n ret\n");
+
+static int s_random_bytes(void *to, size_t n) { for (size_t i = 0; i < n; i += 256) if (getentropy((char *)to + i, n - i < 256 ? n - i : 256)) return -4300; return 0; }
+static int s_mach_port_deallocate(uint32_t task, uint32_t port) { (void)task; (void)port; return 0; }
+static uint32_t s_mach_thread_self(void) { return syscall(SYS_gettid); }
+static void s_icache(void *p, size_t n) { __builtin___clear_cache((char *)p, (char *)p + n); }
+static void s_uuid_unparse(const uint8_t *u, char *to) {
+    sprintf(to, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+}
+/* libarchive's mode_t is 16 bits on macOS: the value is passed in a register either way */
+static void s_entry_perm(struct archive_entry *e, uint32_t mode) { archive_entry_set_perm(e, mode & 0xffff); }
+static void s_entry_filetype(struct archive_entry *e, uint32_t type) { archive_entry_set_filetype(e, type & 0xffff); }
+
+/* CommonCrypto's elliptic curves (P-256), through OpenSSL. Keys are EC_KEY; the binary format is X9.63: 04 || X || Y [|| D] */
+enum { CC_OK = 0, CC_PARAM = -4300, CC_DECODE = -4304, CC_UNIMPLEMENTED = -4305 };
+static int ec_generate(size_t bits, EC_KEY **pub, EC_KEY **priv) {
+    if (bits != 256) return CC_UNIMPLEMENTED;
+    EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (!k || !EC_KEY_generate_key(k)) return CC_PARAM;
+    *priv = k; *pub = EC_KEY_dup(k);
+    EC_KEY_set_private_key(*pub, NULL);
+    return CC_OK;
+}
+static size_t ec_size(EC_KEY *k) { (void)k; return 256; }
+static void ec_release(EC_KEY *k) { if (k) EC_KEY_free(k); }
+static int ec_export(int format, uint8_t *out, size_t *out_len, int type, EC_KEY *k) {
+    if (format != 0) return CC_UNIMPLEMENTED;
+    uint8_t buf[200];
+    size_t n = EC_POINT_point2oct(EC_KEY_get0_group(k), EC_KEY_get0_public_key(k), POINT_CONVERSION_UNCOMPRESSED, buf, sizeof buf, NULL);
+    if (!n) return CC_PARAM;
+    if (type == 1) { const BIGNUM *d = EC_KEY_get0_private_key(k); if (!d) return CC_PARAM; BN_bn2binpad(d, buf + n, 32); n += 32; }
+    if (*out_len < n) { *out_len = n; return -4301; }
+    memcpy(out, buf, n); *out_len = n;
+    return CC_OK;
+}
+static int ec_import(int format, const uint8_t *in, size_t len, int type, EC_KEY **key) {
+    if (format != 0) return CC_UNIMPLEMENTED;
+    EC_KEY *k = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    EC_POINT *p = EC_POINT_new(EC_KEY_get0_group(k));
+    size_t point = type == 1 ? len - 32 : len;
+    if (!EC_POINT_oct2point(EC_KEY_get0_group(k), p, in, point, NULL) || !EC_KEY_set_public_key(k, p)) { EC_POINT_free(p); EC_KEY_free(k); return CC_DECODE; }
+    EC_POINT_free(p);
+    if (type == 1) { BIGNUM *d = BN_bin2bn(in + point, 32, NULL); EC_KEY_set_private_key(k, d); BN_free(d); }
+    *key = k;
+    return CC_OK;
+}
+static int ec_sign(EC_KEY *k, const uint8_t *hash, size_t n, uint8_t *sig, size_t *sig_len) {
+    unsigned len = *sig_len;
+    if (!ECDSA_sign(0, hash, n, sig, &len, k)) return CC_PARAM;
+    *sig_len = len;
+    return CC_OK;
+}
+static int ec_verify(EC_KEY *k, const uint8_t *hash, size_t n, const uint8_t *sig, size_t sig_len, uint32_t *valid) {
+    int r = ECDSA_verify(0, hash, n, sig, sig_len, k);
+    *valid = r == 1;
+    return r < 0 ? CC_DECODE : CC_OK;
+}
+
 static double s_exp10(double x) { return exp10(x); }
 
 static const struct { const char *name; void *value; } more[] = {
@@ -497,6 +571,18 @@ static const struct { const char *name; void *value; } more[] = {
     S(powf), S(sqrtf), S(expf), S(logf), S(roundf), S(truncf), S(fmodf), S(nearbyint), S(rint), S(lround), S(llround), S(atof), S(atoll), S(labs), S(llabs),
     R("__exp10", s_exp10), S(random), S(srandom), S(rand), S(srand), S(feclearexcept), S(fetestexcept), S(fegetround), S(fesetround), S(__divti3), S(__udivti3),
     /* Apple's libraries */
+    R("setjmp", s_setjmp), R("_setjmp", s_setjmp), R("longjmp", s_longjmp), R("_longjmp", s_longjmp), R("_Exit", _exit),
+    R("CCRandomGenerateBytes", s_random_bytes), R("mach_port_deallocate", s_mach_port_deallocate), R("mach_thread_self", s_mach_thread_self),
+    R("sys_icache_invalidate", s_icache), R("sys_dcache_flush", s_icache), R("uuid_unparse", s_uuid_unparse), R("uuid_unparse_upper", s_uuid_unparse),
+    R("CCECCryptorGeneratePair", ec_generate), R("CCECGetKeySize", ec_size), R("CCECCryptorRelease", ec_release), R("CCECCryptorExportKey", ec_export),
+    R("CCECCryptorImportKey", ec_import), R("CCECCryptorSignHash", ec_sign), R("CCECCryptorVerifyHash", ec_verify),
+    S(archive_entry_free), S(archive_entry_new), S(archive_entry_pathname), R("archive_entry_set_filetype", s_entry_filetype), S(archive_entry_set_pathname),
+    R("archive_entry_set_perm", s_entry_perm), S(archive_entry_set_size), S(archive_entry_size), S(archive_read_close), S(archive_read_data), S(archive_read_free),
+    S(archive_read_new), S(archive_read_next_header), S(archive_read_open_memory), S(archive_read_support_filter_bzip2), S(archive_read_support_format_tar),
+    S(archive_write_close), S(archive_write_data), S(archive_write_free), S(archive_write_header), S(archive_write_new), S(archive_write_open_memory),
+    S(archive_write_set_format_pax_restricted), S(archive_error_string), S(archive_read_support_format_all), S(archive_read_support_filter_all),
+    S(BZ2_bzBuffToBuffCompress), S(BZ2_bzBuffToBuffDecompress), S(BZ2_bzDecompress), S(BZ2_bzDecompressEnd), S(BZ2_bzDecompressInit),
+    S(BZ2_bzCompress), S(BZ2_bzCompressEnd), S(BZ2_bzCompressInit),
     R("CC_SHA256_Init", sha_init), R("CC_SHA256_Update", sha_update), R("CC_SHA256_Final", sha_final),
     R("CFPreferencesGetAppBooleanValue", s_pref_bool), R("CFPreferencesGetAppIntegerValue", s_pref_int), R("CFStringCreateWithCString", s_cfstring),
     R("CFStringCreateWithCStringNoCopy", s_cfstring_nocopy), R("CFRelease", s_cfrelease), R("kCFAllocatorDefault", cf_data), R("kCFAllocatorNull", cf_data + 1),
