@@ -138,6 +138,7 @@ jobs:
           ( time MACHORUN_TRACE=1 timeout 900 /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a ) > run.log 2>&1; echo "exit $?"; grep -v "^machorun: open " run.log | tail -60; grep "^machorun: open " run.log | tail -25
           for f in /tmp/*-nt-*.err /tmp/*-nt-*.out; do [ -s "$f" ] && { echo "--- $f"; head -c 3000 "$f"; echo; }; done
           echo "=== applegpu-nt -archs"; timeout 120 strace -f -e trace=write,writev,exit_group,execve,openat -o /tmp/st.txt /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs; echo "exit $?"
+          echo "--- missing files"; grep ENOENT /tmp/st.txt | grep -v '\.so\|/etc/ld\|glibc-hwcaps\|/usr/lib/aarch64\|/lib/aarch64' | head -20
           echo "--- traced"; MACHORUN_TRACE=1 timeout 120 /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs 2>&1 | grep -v "^machorun: open \|^machorun: map" | head -80
           echo "--- config.yaml"; head -60 /tmp/mt/tc/lib/air-nt/config.yaml
           ls -la; sha256sum *.mtl4a || true; cmp mac.mtl4a linux.mtl4a && echo SAME || echo DIFFERENT
