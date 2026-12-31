@@ -36,10 +36,10 @@ jobs:
       - name: The test case on macOS, with Apple's own metal-tt
         run: |
           mkdir -p /tmp/case && cd /tmp/case
-          xcrun -sdk iphoneos metal -target air64-apple-ios18.0 -o tiny.metallib $GITHUB_WORKSPACE/probe/case/tiny.metal
+          xcrun -sdk iphoneos metal -target air64-apple-ios26.0 -o tiny.metallib $GITHUB_WORKSPACE/probe/case/tiny.metal
           sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
           xcrun -sdk iphoneos metal-tt -version | head -2
-          time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 18.0 tiny.mtl4-json -o mac.mtl4a; ls -la; shasum -a 256 mac.mtl4a
+          time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o mac.mtl4a; ls -la; shasum -a 256 mac.mtl4a
       - uses: actions/upload-artifact@v4
         with:
           name: case
@@ -130,7 +130,7 @@ jobs:
           echo "=== missing with the backend: $(grep -c ^MISSING imp2.txt)"; grep ^MISSING imp2.txt | head -60
           echo "=== -version"; MACHORUN_TRACE=1 timeout 120 /tmp/machorun $C bin/air-tt -version 2>&1 | tail -30 || true
           echo "=== compile"; cd /tmp/case && sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
-          ( time timeout 900 /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 18.0 tiny.mtl4-json -o linux.mtl4a ) > run.log 2>&1; echo "exit $?"; tail -40 run.log
+          ( time timeout 900 /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a ) > run.log 2>&1; echo "exit $?"; tail -40 run.log
           ls -la; sha256sum *.mtl4a || true; cmp mac.mtl4a linux.mtl4a && echo SAME || echo DIFFERENT
       - name: Remove the toolchain
         if: always()
