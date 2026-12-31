@@ -1,0 +1,66 @@
+# One-off probe: which libraries and libSystem functions metal-tt (Apple's Metal Toolchain) imports, to judge whether
+# malum-linux-builder's machorun (pectin/aot) could run it on Linux. Only text lists leave the runner, no Apple file.
+name: metal-tt probe
+on:
+  push:
+    branches: [probe-metal-tt]
+jobs:
+  probe:
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - name: Download the Metal Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -5
+      - name: List metal-tt's imports
+        run: |
+          set -x
+          mkdir -p out
+          T=$(xcrun -sdk iphoneos -f metal-tt) || T=$(xcrun -f metal-tt)
+          echo "$T" > out/path.txt
+          D=$(dirname "$T")/..
+          "$T" --version > out/version.txt 2>&1 || true
+          file "$T" > out/file.txt; lipo -info "$T" >> out/file.txt
+          ls -la "$(dirname "$T")" > out/bin_dir.txt
+          find "$D" -name '*.dylib' -o -name '*.framework' -maxdepth 3 > out/toolchain_libs.txt 2>/dev/null || true
+          A=arm64; lipo -info "$T" | grep -q arm64 || A=x86_64; echo "$A" > out/arch.txt
+          otool -arch $A -L "$T" > out/metal-tt.otool.txt
+          nm -arch $A -u "$T" | sort -u > out/metal-tt.undef.txt
+          # every library metal-tt loads that is not in /usr/lib or /System: their imports and exports too
+          : > out/libs.txt
+          todo=$(otool -arch $A -L "$T" | awk 'NR>1{print $1}')
+          seen=" "
+          while [ -n "$todo" ]; do
+            next=""
+            for l in $todo; do
+              case "$seen" in *" $l "*) continue;; esac; seen="$seen$l "
+              echo "$l" >> out/libs.txt
+              case "$l" in /usr/lib/*|/System/*) continue;; esac
+              n=$(basename "$l")
+              f=$(find "$D" "$(xcode-select -p)/Toolchains" -name "$n" -type f 2>/dev/null | head -1)
+              [ -n "$f" ] || f=$(find "$D" -path "*${n}*" -type f -perm -u+x 2>/dev/null | head -1)
+              [ -n "$f" ] || { echo "not found: $l" >> out/libs.txt; continue; }
+              echo "  -> $f ($(du -h "$f" | cut -f1))" >> out/libs.txt
+              otool -arch $A -L "$f" > "out/lib.$n.otool.txt" 2>&1
+              nm -arch $A -u "$f" 2>/dev/null | sort -u > "out/lib.$n.undef.txt"
+              nm -arch $A -gU "$f" 2>/dev/null | awk '{print $NF}' | sort -u > "out/lib.$n.defined.txt"
+              next="$next $(otool -arch $A -L "$f" | awk 'NR>1{print $1}')"
+            done
+            todo=$next
+          done
+          # what the whole set needs from system libraries: undefined minus defined inside the set
+          cat out/*.undef.txt | sort -u > out/all.undef.txt
+          cat out/lib.*.defined.txt 2>/dev/null | sort -u > out/all.defined.txt
+          comm -23 out/all.undef.txt out/all.defined.txt > out/needs_from_system.txt
+          wc -l out/needs_from_system.txt
+          grep -c '^_objc_\|^_OBJC_' out/needs_from_system.txt || true
+          grep -c '^_dispatch_' out/needs_from_system.txt || true
+          grep -c '^_CF\|^_kCF' out/needs_from_system.txt || true
+          grep -c '^_xpc_' out/needs_from_system.txt || true
+          grep '/System/\|/usr/lib' out/libs.txt | sort -u
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-tt-imports
+          path: out/
+          retention-days: 7
