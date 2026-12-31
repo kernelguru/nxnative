@@ -13,18 +13,19 @@ jobs:
         run: |
           xcodebuild -version
           xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -5
-      - name: Find the program behind the metal-tt launcher and list its imports
+      - name: air-tt and the GPU backends it loads
         run: |
-          T=$(xcrun -sdk iphoneos -f metal-tt); R=$(cd "$(dirname "$T")/../.." && pwd); echo "toolchain root: $R"
-          echo "=== launcher strings"; strings -a "$T" | grep -i -E "/|libexec|%s|tt|exec" | head -40
-          echo "=== biggest files"; find "$R" -type f -size +2M -exec ls -la {} + | sort -k5 -n -r | awk '{print $5, $9}' | head -30
-          echo "=== dirs"; find "$R" -maxdepth 4 -type d | head -60
-          for f in $(find "$R" -type f -size +2M | head -40); do
-            if file "$f" | grep -q Mach-O; then
-              echo "=== $f"; file "$f" | cut -c1-200
-              A=arm64; lipo -info "$f" 2>/dev/null | grep -q arm64 || A=x86_64
-              otool -arch $A -L "$f" | tail -n +2
-              echo "--- undefined (count by prefix)"; nm -arch $A -u "$f" 2>/dev/null | sed -E 's/^_+//' | sed -E 's/^(objc|OBJC|dispatch|CF|kCF|xpc|pthread|os_|Z).*/\1/; t; s/.*/libc-etc/' | sort | uniq -c
-            fi
+          T=$(xcrun -sdk iphoneos -f metal-tt); R=$(cd "$(dirname "$T")/../.." && pwd); V=$R/usr/metal/32023
+          ls -la $V/bin | grep -E " (air-tt|metal-tt|air-nt|applegpu-nt)" ; ls -la $V/lib | head -40
+          for f in $V/bin/air-tt $V/bin/air-nt $V/lib/libapplegpu24-nt.dylib $V/lib/libapplegpu-nt.dylib; do
+            [ -e "$f" ] || { echo "=== missing $f"; continue; }
+            f=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$f")
+            echo "=== $f ($(du -h "$f" | cut -f1))"
+            otool -arch arm64 -L "$f" | tail -n +2
+            nm -arch arm64 -u "$f" 2>/dev/null | sort -u > /tmp/u.txt
+            echo "--- undefined: $(wc -l < /tmp/u.txt) total"
+            awk '{s=$1; sub(/^_+/,"",s); if (s ~ /^(objc|OBJC)/) k="objc"; else if (s ~ /^dispatch/) k="dispatch"; else if (s ~ /^(CF|kCF)/) k="CoreFoundation"; else if (s ~ /^xpc/) k="xpc"; else if (s ~ /^pthread/) k="pthread"; else if (s ~ /^Z/) k="c++"; else if (s ~ /^(mach|task|vm_|thread_|host_|semaphore)/) k="mach"; else k="libc/other"; c[k]++} END{for (k in c) print c[k], k}' /tmp/u.txt | sort -rn
+            echo "--- non-C++ list"; grep -v '^__Z' /tmp/u.txt | tr '\n' ' '; echo
+            echo "--- dlopen strings"; strings -a "$f" | grep -E "\.dylib|\.bundle|nt\.dylib|@rpath|@loader_path|@executable_path" | sort -u | head -30
           done
-          echo "=== run metal-tt with no args"; "$T" 2>&1 | head -20 || true
+          echo "=== metal-tt help"; $V/bin/air-tt --help 2>&1 | head -30 || true
