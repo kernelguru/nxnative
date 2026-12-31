@@ -1,0 +1,21 @@
+name: metal catalog probe
+on:
+  push:
+    branches: [probe-metal-tt]
+jobs:
+  catalog:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Apple's catalog from Linux
+        run: |
+          for u in https://mesu.apple.com/assets/macos/com_apple_MobileAsset_MetalToolchain/com_apple_MobileAsset_MetalToolchain.xml \
+                   https://mesu.apple.com/assets/com_apple_MobileAsset_MetalToolchain/com_apple_MobileAsset_MetalToolchain.xml; do
+            echo "== $u"; curl -sS -o cat.xml -w '%{http_code} %{size_download}\n' "$u"; head -c 200 cat.xml; echo
+            python3 - <<'PY' || true
+          import plistlib
+          d = plistlib.load(open('cat.xml', 'rb'))
+          for a in d.get('Assets', []):
+              print({k: v for k, v in a.items() if k not in ('ArchiveDecryptionKey', '_Measurement')})
+          PY
+          done
+          sudo apt-get install -y -qq 7zip > /dev/null; 7zz | head -3; 7zz i | grep -i -E "apfs|dmg|hfs" | head
