@@ -13,57 +13,18 @@ jobs:
         run: |
           xcodebuild -version
           xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -5
-      - name: List metal-tt's imports
+      - name: Find the program behind the metal-tt launcher and list its imports
         run: |
-          set -x
-          mkdir -p out
-          T=$(xcrun -sdk iphoneos -f metal-tt) || T=$(xcrun -f metal-tt)
-          echo "$T" > out/path.txt
-          D=$(dirname "$T")/..
-          "$T" --version > out/version.txt 2>&1 || true
-          file "$T" > out/file.txt; lipo -info "$T" >> out/file.txt
-          ls -la "$(dirname "$T")" > out/bin_dir.txt
-          find "$D" -name '*.dylib' -o -name '*.framework' -maxdepth 3 > out/toolchain_libs.txt 2>/dev/null || true
-          A=arm64; lipo -info "$T" | grep -q arm64 || A=x86_64; echo "$A" > out/arch.txt
-          otool -arch $A -L "$T" > out/metal-tt.otool.txt
-          nm -arch $A -u "$T" | sort -u > out/metal-tt.undef.txt
-          # every library metal-tt loads that is not in /usr/lib or /System: their imports and exports too
-          : > out/libs.txt
-          todo=$(otool -arch $A -L "$T" | awk 'NR>1{print $1}')
-          seen=" "
-          while [ -n "$todo" ]; do
-            next=""
-            for l in $todo; do
-              case "$seen" in *" $l "*) continue;; esac; seen="$seen$l "
-              echo "$l" >> out/libs.txt
-              case "$l" in /usr/lib/*|/System/*) continue;; esac
-              n=$(basename "$l")
-              f=$(find "$D" "$(xcode-select -p)/Toolchains" -name "$n" -type f 2>/dev/null | head -1)
-              [ -n "$f" ] || f=$(find "$D" -path "*${n}*" -type f -perm -u+x 2>/dev/null | head -1)
-              [ -n "$f" ] || { echo "not found: $l" >> out/libs.txt; continue; }
-              echo "  -> $f ($(du -h "$f" | cut -f1))" >> out/libs.txt
-              otool -arch $A -L "$f" > "out/lib.$n.otool.txt" 2>&1
-              nm -arch $A -u "$f" 2>/dev/null | sort -u > "out/lib.$n.undef.txt"
-              nm -arch $A -gU "$f" 2>/dev/null | awk '{print $NF}' | sort -u > "out/lib.$n.defined.txt"
-              next="$next $(otool -arch $A -L "$f" | awk 'NR>1{print $1}')"
-            done
-            todo=$next
+          T=$(xcrun -sdk iphoneos -f metal-tt); R=$(cd "$(dirname "$T")/../.." && pwd); echo "toolchain root: $R"
+          echo "=== launcher strings"; strings -a "$T" | grep -i -E "/|libexec|%s|tt|exec" | head -40
+          echo "=== biggest files"; find "$R" -type f -size +2M -exec ls -la {} + | sort -k5 -n -r | awk '{print $5, $9}' | head -30
+          echo "=== dirs"; find "$R" -maxdepth 4 -type d | head -60
+          for f in $(find "$R" -type f -size +2M | head -40); do
+            if file "$f" | grep -q Mach-O; then
+              echo "=== $f"; file "$f" | cut -c1-200
+              A=arm64; lipo -info "$f" 2>/dev/null | grep -q arm64 || A=x86_64
+              otool -arch $A -L "$f" | tail -n +2
+              echo "--- undefined (count by prefix)"; nm -arch $A -u "$f" 2>/dev/null | sed -E 's/^_+//' | sed -E 's/^(objc|OBJC|dispatch|CF|kCF|xpc|pthread|os_|Z).*/\1/; t; s/.*/libc-etc/' | sort | uniq -c
+            fi
           done
-          # what the whole set needs from system libraries: undefined minus defined inside the set
-          cat out/*.undef.txt | sort -u > out/all.undef.txt
-          cat out/lib.*.defined.txt 2>/dev/null | sort -u > out/all.defined.txt
-          comm -23 out/all.undef.txt out/all.defined.txt > out/needs_from_system.txt
-          wc -l out/needs_from_system.txt
-          grep -c '^_objc_\|^_OBJC_' out/needs_from_system.txt || true
-          grep -c '^_dispatch_' out/needs_from_system.txt || true
-          grep -c '^_CF\|^_kCF' out/needs_from_system.txt || true
-          grep -c '^_xpc_' out/needs_from_system.txt || true
-          grep '/System/\|/usr/lib' out/libs.txt | sort -u
-          for f in path version file arch libs metal-tt.otool needs_from_system; do echo "=== $f"; cat out/$f.txt; done
-          echo "=== bin_dir"; head -40 out/bin_dir.txt
-          for f in out/lib.*.otool.txt; do echo "=== $f"; cat "$f"; done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: metal-tt-imports
-          path: out/
-          retention-days: 7
+          echo "=== run metal-tt with no args"; "$T" 2>&1 | head -20 || true
