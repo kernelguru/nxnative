@@ -1,0 +1,37 @@
+# One-off: the built image, as Marc's x86 machine runs it: install the macOS Metal Toolchain from Apple, then metal-tt through xcrun on a test case.
+name: smoke metal-tt
+on:
+  push:
+    branches: [smoke-metaltt]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: The test case (compiled on a Mac by the probe)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list -R "$GITHUB_REPOSITORY" -w "metal-tt probe" -s success -L 1 --json databaseId -q '.[0].databaseId')
+          gh run download "$run" -R "$GITHUB_REPOSITORY" -n case -D /tmp/case; ls -la /tmp/case
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: probe-metal-tt
+          path: probe
+      - name: In the image
+        run: |
+          IMG=ghcr.io/kernelguru/nxnative-linux:sha-${SHA:0:7}
+          docker pull -q ghcr.io/kernelguru/nxnative-linux:latest
+          mkdir -p /tmp/data && sed "s#TINY_PATH#/case/tiny.metallib#" probe/probe/case/tiny.mtl4-json > /tmp/case/tiny.mtl4-json
+          docker run --rm -v /tmp/data:/data -v /tmp/case:/case --entrypoint bash ghcr.io/kernelguru/nxnative-linux:latest -c '
+            set -e
+            ls -la /opt/machorun; cat /opt/nxnative/linux/metal-toolchain.json | python3 -c "import json,sys; j=json.load(sys.stdin); print(j[\"build\"], j[\"size\"])"
+            time python3 /opt/nxnative/linux/setup/setup.py metaltc
+            python3 /opt/nxnative/linux/setup/setup.py status | grep -i "metal"
+            cd /case && time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a
+            sha256sum /case/*.mtl4a; cmp /case/mac.mtl4a /case/linux.mtl4a && echo SAME
+            time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux2.mtl4a; cmp /case/mac.mtl4a /case/linux2.mtl4a && echo SAME again'
