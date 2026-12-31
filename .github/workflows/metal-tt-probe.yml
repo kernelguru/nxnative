@@ -53,10 +53,9 @@ jobs:
           mkdir -p /tmp/mt && cd /tmp/mt
           curl -sSfL -o asset.aar "${{ needs.where.outputs.url }}"
           python3 $GITHUB_WORKSPACE/probe/aea_asset.py decrypt asset.aar asset.aa; rm asset.aar
-          python3 $GITHUB_WORKSPACE/probe/aea_asset.py list asset.aa | awk '$3 > 1000000 || NR < 30'
-          D=$(python3 $GITHUB_WORKSPACE/probe/aea_asset.py list asset.aa | awk '$2 ~ /\.dmg$/ {print $2; exit}'); echo "dmg: $D"
-          python3 $GITHUB_WORKSPACE/probe/aea_asset.py get asset.aa "$D" a; rm asset.aa
-          file "a/$D"; dmg2img -s "a/$D" img.raw > /dev/null 2>&1 || cp "a/$D" img.raw; rm -rf a
+          python3 $GITHUB_WORKSPACE/probe/aea_asset.py list asset.aa | cut -c1-300
+          python3 $GITHUB_WORKSPACE/probe/aea_asset.py biggest asset.aa big.bin; rm asset.aa; file big.bin; head -c 64 big.bin | xxd | head -4
+          dmg2img -s big.bin img.raw > /dev/null 2>&1 && rm big.bin || mv big.bin img.raw
           /tmp/apfs-tool info img.raw 2>&1 | head
           P=; for p in "" @1 @2; do /tmp/apfs-tool ls "img.raw$p:first:/" > /dev/null 2>&1 && { P=$p; break; }; done; echo "part: $P"
           /tmp/apfs-tool ls "img.raw$P:first:/"

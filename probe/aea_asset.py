@@ -49,7 +49,12 @@ def main(a):
     if a[0] == 'decrypt': decrypt(a[1], a[2])
     elif a[0] == 'list':
         for fl, off, n in entries(a[1]):
-            print(fl.get('TYP'), fl.get('PAT'), n)
+            print(n, {k: v for k, v in fl.items() if k != 'DAT'})
+    elif a[0] == 'biggest':   # the largest entry's data to a file
+        fl, off, n = max(entries(a[1]), key=lambda e: e[2])
+        with open(a[1], 'rb') as f, open(a[2], 'wb') as o:
+            f.seek(off); left = n
+            while left: c = f.read(min(left, 1 << 24)); o.write(c); left -= len(c)
     elif a[0] == 'get':
         pre, dest = a[2], Path(a[3])
         with open(a[1], 'rb') as f:
