@@ -34,6 +34,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
+#include <syslog.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -521,6 +522,12 @@ static int ec_verify(EC_KEY *k, const uint8_t *hash, size_t n, const uint8_t *si
     return r < 0 ? CC_DECODE : CC_OK;
 }
 
+int v_abort_report(const char *f, const uint64_t *a);
+int v_abort_report(const char *f, const uint64_t *a) { char m[1024]; v_snprintf(m, sizeof m, f, a); fprintf(stderr, "machorun: the program aborted: %s\n", m); _exit(134); }
+VARIADIC(s_abort_report, v_abort_report, "x1");
+int v_syslog(int priority, const char *f, const uint64_t *a);
+int v_syslog(int priority, const char *f, const uint64_t *a) { if (trace()) { char m[1024]; v_snprintf(m, sizeof m, f, a); TRACE("syslog %d: %s", priority, m); } return 0; }
+VARIADIC(s_syslog, v_syslog, "x2");
 static double s_exp10(double x) { return exp10(x); }
 
 static const struct { const char *name; void *value; } more[] = {
@@ -549,6 +556,7 @@ static const struct { const char *name; void *value; } more[] = {
     R("pthread_rwlock_tryrdlock", rw_tryrdlock), R("pthread_rwlock_trywrlock", rw_trywrlock), R("pthread_rwlock_unlock", rw_unlock),
     R("pthread_mach_thread_np", s_mach_thread_np), R("pthread_key_delete", s_key_delete), R("__ulock_wait", s_ulock_wait), R("__ulock_wake", s_ulock_wake),
     /* the loader */
+    R("abort_report_np", s_abort_report), R("syslog$DARWIN_EXTSN", s_syslog), R("syslog", s_syslog), S(openlog), S(closelog),
     R("_tlv_bootstrap", machorun_tlv_thunk), R("_tlv_atexit", s_register_remove),
     R("dlopen", machorun_dlopen), R("dlsym", machorun_dlsym), R("dlerror", machorun_dlerror), R("dladdr", machorun_dladdr), R("dlclose", s_dlclose),
     R("dlopen_preflight", s_dlopen_preflight), R("_dyld_find_unwind_sections", machorun_unwind_sections), R("_dyld_register_func_for_remove_image", s_register_remove),
