@@ -66,8 +66,8 @@ jobs:
           /tmp/apfs-tool ls "img.raw$P:first:/"
           V=Metal.xctoolchain/usr/metal/32023
           mkdir -p tc/bin tc/lib
-          /tmp/apfs-tool get "img.raw$P:first:/$V/bin/air-tt" tc/bin/air-tt
-          for l in libapplegpu24-nt.dylib libapplegpu-nt.dylib; do /tmp/apfs-tool get "img.raw$P:first:/$V/lib/$l" tc/lib/$l; done
+          sudo /tmp/apfs-tool get "img.raw$P:first:/$V/bin/air-tt" tc/bin/air-tt
+          for l in libapplegpu24-nt.dylib libapplegpu-nt.dylib; do sudo /tmp/apfs-tool get "img.raw$P:first:/$V/lib/$l" tc/lib/$l; done; sudo chown -R runner tc
           echo "=== lib/applegpu-nt"; /tmp/apfs-tool ls "img.raw$P:first:/$V/lib/applegpu-nt" | head -50
           ls -la tc/bin tc/lib; rm -rf asset.zip img.raw a
       - name: air-tt under machorun
