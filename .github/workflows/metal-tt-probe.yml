@@ -47,6 +47,8 @@ jobs:
           xcrun -sdk iphoneos metal -target air64-apple-ios26.0 -o many.metallib $GITHUB_WORKSPACE/probe/case/many.metal
           sed "s#MANY_PATH#$PWD/many.metallib#" $GITHUB_WORKSPACE/probe/case/many.mtl4-json > many.mtl4-json
           time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o mac-many.mtl4a; shasum -a 256 mac-many.mtl4a
+          xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o mac-many2.mtl4a; cmp mac-many.mtl4a mac-many2.mtl4a && echo "mac is deterministic" || echo "mac differs between runs"
+          ls -la *.mtl4a; xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 -j 1 many.mtl4-json -o mac-many-j1.mtl4a 2>&1 | tail -2; shasum -a 256 mac-many-j1.mtl4a
       - uses: actions/upload-artifact@v4
         with:
           name: case
@@ -55,6 +57,7 @@ jobs:
             /tmp/case/mac.mtl4a
             /tmp/case/many.metallib
             /tmp/case/mac-many.mtl4a
+            /tmp/case/mac-many-j1.mtl4a
           retention-days: 3
   libcxx:
     # LLVM's libc++ (with libc++abi and libunwind linked in) as a Mach-O arm64 dylib, in place of macOS's own for machorun
@@ -108,7 +111,7 @@ jobs:
             sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
             printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/arm64.sources > /dev/null
             sudo apt-get update -qq && sudo apt-get install -y -qq strace dmg2img liblzfse1 python3-cryptography qemu-user gcc-aarch64-linux-gnu libc6:arm64 libarchive-dev:arm64 libbz2-dev:arm64 libssl-dev:arm64 > /dev/null
-            CC=aarch64-linux-gnu-gcc; echo "RUN=qemu-aarch64" >> $GITHUB_ENV; echo "MACHORUN_QEMU=qemu-aarch64" >> $GITHUB_ENV
+            CC=aarch64-linux-gnu-gcc; echo "RUN=$(command -v qemu-aarch64)" >> $GITHUB_ENV; echo "MACHORUN_QEMU=$(command -v qemu-aarch64)" >> $GITHUB_ENV
           else
             sudo apt-get update -qq && sudo apt-get install -y -qq strace dmg2img liblzfse1 python3-cryptography libarchive-dev libbz2-dev libssl-dev > /dev/null
             CC=gcc; echo "RUN=" >> $GITHUB_ENV
@@ -153,7 +156,13 @@ jobs:
           grep -E "Elapsed|Maximum resident|User time|System time" t1.txt; grep -v "^\s" t1.txt | tail -5
           echo "=== 64 pipelines"; /usr/bin/time -v $RUN /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o linux-many.mtl4a 2> t2.txt; echo "exit $?"
           grep -E "Elapsed|Maximum resident|User time|System time" t2.txt; grep -v "^\s" t2.txt | tail -5
-          sha256sum *.mtl4a; cmp mac.mtl4a linux.mtl4a && echo "SAME one"; cmp mac-many.mtl4a linux-many.mtl4a && echo "SAME many"
+          $RUN /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o linux-many2.mtl4a; cmp linux-many.mtl4a linux-many2.mtl4a && echo "linux is deterministic"
+          ls -la *.mtl4a; sha256sum *.mtl4a; cmp mac.mtl4a linux.mtl4a && echo "SAME one"; cmp mac-many.mtl4a linux-many.mtl4a && echo "SAME many"; cmp mac-many-j1.mtl4a linux-many.mtl4a && echo "SAME as mac -j 1"
+          python3 - <<'PY'
+          a, b = open('mac-many.mtl4a', 'rb').read(), open('linux-many.mtl4a', 'rb').read()
+          d = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
+          print(len(a), len(b), 'differing bytes:', len(d), 'first at', d[:8])
+          PY
       - name: Remove the toolchain
         if: always()
         run: rm -rf /tmp/mt
