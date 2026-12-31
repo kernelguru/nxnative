@@ -184,6 +184,20 @@ int v_fcntl(int fd, int command, const uint64_t *arg) {
         return 0;
     }
     case 42: case 44: case 45: case 48: case 51: return 0; /* hints about storage */
+    case 7: case 8: case 9: { /* F_GETLK, F_SETLK, F_SETLKW: struct flock is start, len, pid, type, whence on macOS */
+        uint8_t *m = (uint8_t *)*arg;
+        struct flock l = {0};
+        int64_t start, len; int32_t pid; int16_t type, whence;
+        memcpy(&start, m, 8); memcpy(&len, m + 8, 8); memcpy(&pid, m + 16, 4); memcpy(&type, m + 20, 2); memcpy(&whence, m + 22, 2);
+        l.l_start = start; l.l_len = len; l.l_pid = pid; l.l_whence = whence;
+        l.l_type = type == 1 ? F_RDLCK : type == 3 ? F_WRLCK : F_UNLCK;   /* macOS: F_RDLCK 1, F_UNLCK 2, F_WRLCK 3 */
+        int r = fcntl(fd, command == 7 ? F_GETLK : command == 8 ? F_SETLK : F_SETLKW, &l);
+        if (!r && command == 7) {
+            type = l.l_type == F_RDLCK ? 1 : l.l_type == F_WRLCK ? 3 : 2; start = l.l_start; len = l.l_len; pid = l.l_pid;
+            memcpy(m, &start, 8); memcpy(m + 8, &len, 8); memcpy(m + 16, &pid, 4); memcpy(m + 20, &type, 2);
+        }
+        return r;
+    }
     }
     fprintf(stderr, "machorun: fcntl %d isn't supported\n", command);
     errno = EINVAL;

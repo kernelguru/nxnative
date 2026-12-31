@@ -445,7 +445,8 @@ void *machorun_dlopen(const char *path, int mode) {
     if (!path) return &images[image_count_at_start - 1];
     struct image *m = loaded(path);
     if (m) return m;
-    if (access(path, R_OK)) { snprintf(dl_error, sizeof dl_error, "dlopen(%s): no such file", path); return NULL; }
+    if (getenv("MACHORUN_TRACE")) fprintf(stderr, "machorun: dlopen %s\n", path);
+    if (access(path, R_OK)) { snprintf(dl_error, sizeof dl_error, "dlopen(%s): no such file", path); if (getenv("MACHORUN_TRACE")) fprintf(stderr, "machorun: %s\n", dl_error); return NULL; }
     if (image_count == MOST_IMAGES) { snprintf(dl_error, sizeof dl_error, "dlopen(%s): too many images", path); return NULL; }
     int first = image_count;
     m = &images[image_count++];
@@ -481,6 +482,7 @@ void *machorun_dlsym(void *handle, const char *name) {
     }
     void *d = darwin_symbol(name);
     if (!d) snprintf(dl_error, sizeof dl_error, "dlsym(%s): symbol not found", name);
+    if (getenv("MACHORUN_TRACE")) fprintf(stderr, "machorun: dlsym %s -> %p\n", name, d);
     return d;
 }
 char *machorun_dlerror(void) { if (!*dl_error) return NULL; static char copy[512]; memcpy(copy, dl_error, sizeof copy); *dl_error = 0; return copy; }
