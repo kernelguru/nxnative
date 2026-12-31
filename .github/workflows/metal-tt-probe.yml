@@ -48,7 +48,7 @@ jobs:
           sed "s#MANY_PATH#$PWD/many.metallib#" $GITHUB_WORKSPACE/probe/case/many.mtl4-json > many.mtl4-json
           time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o mac-many.mtl4a; shasum -a 256 mac-many.mtl4a
           xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o mac-many2.mtl4a; cmp mac-many.mtl4a mac-many2.mtl4a && echo "mac is deterministic" || echo "mac differs between runs"
-          ls -la *.mtl4a; xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 -j 1 many.mtl4-json -o mac-many-j1.mtl4a 2>&1 | tail -2; shasum -a 256 mac-many-j1.mtl4a
+          ls -la *.mtl4a
       - uses: actions/upload-artifact@v4
         with:
           name: case
@@ -57,7 +57,6 @@ jobs:
             /tmp/case/mac.mtl4a
             /tmp/case/many.metallib
             /tmp/case/mac-many.mtl4a
-            /tmp/case/mac-many-j1.mtl4a
           retention-days: 3
   libcxx:
     # LLVM's libc++ (with libc++abi and libunwind linked in) as a Mach-O arm64 dylib, in place of macOS's own for machorun
@@ -157,11 +156,16 @@ jobs:
           echo "=== 64 pipelines"; /usr/bin/time -v $RUN /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o linux-many.mtl4a 2> t2.txt; echo "exit $?"
           grep -E "Elapsed|Maximum resident|User time|System time" t2.txt; grep -v "^\s" t2.txt | tail -5
           $RUN /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o linux-many2.mtl4a; cmp linux-many.mtl4a linux-many2.mtl4a && echo "linux is deterministic"
-          ls -la *.mtl4a; sha256sum *.mtl4a; cmp mac.mtl4a linux.mtl4a && echo "SAME one"; cmp mac-many.mtl4a linux-many.mtl4a && echo "SAME many"; cmp mac-many-j1.mtl4a linux-many.mtl4a && echo "SAME as mac -j 1"
+          ls -la *.mtl4a; sha256sum *.mtl4a; cmp mac.mtl4a linux.mtl4a && echo "SAME one"; cmp mac-many.mtl4a linux-many.mtl4a && echo "SAME many"
           python3 - <<'PY'
           a, b = open('mac-many.mtl4a', 'rb').read(), open('linux-many.mtl4a', 'rb').read()
           d = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
           print(len(a), len(b), 'differing bytes:', len(d), 'first at', d[:8])
+          import collections
+          def chunks(x):   # the archive's pieces, as a multiset of 64-byte blocks: the same content in another order compares equal
+              return collections.Counter(x[i:i + 64] for i in range(0, len(x), 64))
+          ca, cb = chunks(a), chunks(b)
+          print('64-byte blocks only on the Mac:', sum((ca - cb).values()), 'only on Linux:', sum((cb - ca).values()), 'of', sum(ca.values()))
           PY
       - name: Remove the toolchain
         if: always()
