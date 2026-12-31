@@ -1,6 +1,6 @@
 # ARM64 decoder emulation for the Linux build
 
-`arm64_emu.py` and `oodle_emu.py` are taken unchanged from NX2Apple (`frontend-qt/nspb_qt/win/`, commit `af4c03ae5`, MIT, see `LICENSE-NX2Apple`). They run the game's own Oodle / LZ5 decoder, which is ARM64 code in its `main` module, under Unicorn. They speak the same tool-mode protocols as the Mac host's `dm/host/hle_oodle.c`:
+`arm64_emu.py` and `oodle_emu.py` are taken unchanged from NX2Apple (`frontend-qt/nspb_qt/win/`, commit `d6f1a733c`; `oodle_emu.py` updated 2026-12-31 for the legacy LZNA flag of `DM_OODLE_SERVE`, MIT, see `LICENSE-NX2Apple`). They run the game's own Oodle / LZ5 decoder, which is ARM64 code in its `main` module, under Unicorn. They speak the same tool-mode protocols as the Mac host's `dm/host/hle_oodle.c`:
 
 - `DM_OODLE_SERVE=1`: requests on stdin, answers on stdout (`shader_split.py`, `uepak.OodleHost`).
 - `DM_OODLE_JOB=<file>`: one job file in, `<file>.out` back (the NSP script's Unreal shader decode).

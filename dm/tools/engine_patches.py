@@ -9,8 +9,152 @@ import struct
 import nso_asm
 import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
-from monolith_fps import locate_interval_setter
+from monolith_fps import locate_interval_setter, setter_current_got_offsets
 from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, locator_searches
+
+
+def _locate_idtech_offline_blas(module):
+    """Disable Switch 2 pre-baked NVIDIA BVH BLASes (r_accelerationStructureEnableOfflineKiwi) so Motor / id Tech builds Metal BLASes at runtime."""
+    marker = b'r_accelerationStructureEnableOfflineKiwi\x00'
+    pos = module.image.find(marker)
+    if pos < 0:
+        raise MatchError('not a Motor/id Tech Switch 2 binary (no r_accelerationStructureEnableOfflineKiwi)')
+    if module.image.find(marker, pos + 1) >= 0:
+        raise MatchError('multiple r_accelerationStructureEnableOfflineKiwi strings')
+
+    ws = module.text
+    fn_of, _ = locator_searches(module)
+    targets_cache = {}
+
+    def fn_targets(fn_start):
+        got = targets_cache.get(fn_start)
+        if got is None:
+            got = Function(module, fn_start, []).branch_targets()
+            targets_cache[fn_start] = got
+        return got
+
+    def writes_or_breaks(word_idx, reg):
+        """True if ws[word_idx] cannot preserve `reg` on fall-through (clobbers `reg`, calls, jumps unconditionally, or is undecodable)."""
+        w = ws[word_idx]
+        if _is_branch_or_ret(w):
+            if (w & 0xff000010) != 0x54000000 and (w & 0x7e000000) not in (0x34000000, 0x36000000):
+                return True
+        insns = list(module.md.disasm(struct.pack('<I', w), word_idx * 4))
+        if len(insns) != 1:
+            return True
+        op = insns[0]
+        if op.mnemonic in (
+            'b', 'bl', 'br', 'blr', 'braa', 'brab', 'braaz', 'brabz',
+            'blraa', 'blrab', 'blraaz', 'blrabz', 'ret', 'retaa', 'retab',
+            'svc', 'hvc', 'smc', 'brk', 'hlt', 'udf',
+        ):
+            return True
+        try:
+            _, w_ids = op.regs_access()
+        except Exception:
+            return True
+        return any(_reg_num(op.reg_name(r)) == reg for r in w_ids)
+
+    # Find idCVar::Init(x0=&cvar, x1="r_accelerationStructureEnableOfflineKiwi", ...) to recover the CVar's global address.
+    cvar_addrs = set()
+    str_page, str_off = pos & ~0xfff, pos & 0xfff
+    for idx, w in enumerate(ws):
+        page = adrp(w, idx * 4)
+        if page is None or page[1] != str_page or page[0] == 31 or idx + 1 >= len(ws):
+            continue
+        r_str = page[0]
+        w1 = ws[idx + 1]
+        if (w1 & 0xffc003ff) != (0x91000000 | (r_str << 5) | 1) or ((w1 >> 10) & 0xfff) != str_off:
+            continue
+        bounds = fn_of(idx * 4)
+        fn_lo, fn_hi = (bounds[0] // 4, bounds[1] // 4) if bounds is not None else (0, len(ws))
+        targets = fn_targets(bounds[0]) if bounds is not None else ()
+        if idx + 1 >= fn_hi or (idx + 1) * 4 in targets:
+            continue
+        # Look nearby (within 8 instructions before/after, same call setup) for adrp xR + add x0, xR, #imm computing &cvar.
+        lo = max(fn_lo, idx - 8)
+        hi = min(fn_hi - 1, idx + 8)
+        for j in range(lo, hi):
+            p0 = adrp(ws[j], j * 4)
+            if p0 is None or p0[0] == 31:
+                continue
+            r0, pg0 = p0
+            for k in range(j + 1, min(fn_hi, j + 5)):
+                if k * 4 in targets:
+                    break
+                wk = ws[k]
+                if (wk & 0xffc003ff) == (0x91000000 | (r0 << 5) | 0):
+                    span_lo, span_hi = min(j, idx), max(k, idx + 1)
+                    if not any(
+                        (m > span_lo and m * 4 in targets)
+                        or (m > k and writes_or_breaks(m, 0))
+                        or (m > idx + 1 and writes_or_breaks(m, 1))
+                        for m in range(span_lo, span_hi + 1)
+                    ):
+                        cvar_addrs.add(pg0 + ((wk >> 10) & 0xfff))
+                    break
+                if writes_or_breaks(k, r0):
+                    break
+
+    if len(cvar_addrs) != 1:
+        raise MatchError(f'expected 1 r_accelerationStructureEnableOfflineKiwi CVar address, found {len(cvar_addrs)}')
+    cvar_addr = next(iter(cvar_addrs))
+    cvar_page, cvar_off = cvar_addr & ~0xfff, cvar_addr & 0xfff
+
+    # Locate every CVar::GetBool() site: adrp xR, #cvar_page ... ldr xR, [xR, #cvar_off] ... ldr wR, [xR, #8] ; cbz/cbnz wR
+    by_fn = {}
+    for idx, w in enumerate(ws):
+        p = adrp(w, idx * 4)
+        if p is None or p[1] != cvar_page or p[0] == 31:
+            continue
+        reg = p[0]
+        bounds = fn_of(idx * 4)
+        fn_end_i = bounds[1] // 4 if bounds is not None else len(ws)
+        targets = fn_targets(bounds[0]) if bounds is not None else ()
+        ldr_idx = None
+        for k in range(idx + 1, min(fn_end_i, idx + 6)):
+            if k * 4 in targets:
+                break
+            ld = ldr64(ws[k])
+            if ld is not None and ld[0] == reg and ld[1] == reg and ld[2] == cvar_off:
+                ldr_idx = k
+                break
+            if writes_or_breaks(k, reg):
+                break
+        if ldr_idx is None:
+            continue
+        # Match ldr wR, [xR, #8] (0xb9400800 | (reg << 5) | reg) followed by cbz/cbnz wR.
+        want_ldr32 = 0xb9400800 | (reg << 5) | reg
+        val_idx = None
+        for k in range(ldr_idx + 1, min(fn_end_i, ldr_idx + 5)):
+            if k * 4 in targets:
+                break
+            if ws[k] == want_ldr32:
+                val_idx = k
+                break
+            if writes_or_breaks(k, reg):
+                break
+        if val_idx is None or val_idx + 1 >= fn_end_i:
+            continue
+        br = ws[val_idx + 1]
+        if (br & 0xfe00001f) != (0x34000000 | reg):  # cbz / cbnz wR
+            continue
+        if bounds is None:
+            if fn_of(val_idx * 4) is not None:
+                continue
+            raise MatchError(f'r_accelerationStructureEnableOfflineKiwi read at {val_idx * 4:#x} outside any function')
+        fn = bounds[0]
+        mov0 = 0x52800000 | reg  # mov wR, #0
+        by_fn.setdefault(fn, []).append((
+            val_idx * 4 - fn,
+            struct.pack('<I', want_ldr32).hex(),
+            struct.pack('<I', mov0).hex(),
+            f'Motor/id Tech offline BLAS disable (r_accelerationStructureEnableOfflineKiwi): ldr w{reg},[x{reg},#8] → mov w{reg},#0',
+        ))
+
+    if not by_fn:
+        raise MatchError('found r_accelerationStructureEnableOfflineKiwi CVar but 0 GetBool() readers')
+    return sorted(by_fn.items())
 
 
 def _locate_redengine_va_reserve(module):
@@ -154,11 +298,15 @@ lets_go_frame_period_binding = [{
 }]
 
 
-def check_sword_shield_period_table(module, start):
+def _locate_sword_shield_scheduler(module):
+    """Locate Pokémon Sword/Shield's 60 Hz scheduler, .bseq sequence clock and material float evaluator structurally."""
     image = module.image
+    words = module.text
     pointers = got_values(image)
 
     def relocated_load(pc, register):
+        if pc + 8 > module.text_end:
+            return 0
         page_word, load_word = struct.unpack_from('<II', image, pc)
         page = adrp(page_word, pc)
         load = ldr64(load_word)
@@ -166,59 +314,954 @@ def check_sword_shield_period_table(module, start):
             return 0
         return pointers.get(page[1] + load[2], 0)
 
-    # The constructor installs the scheduler vtable at +0x118, and both app
-    # selectors dispatch through its second entry. Code fingerprints alone
-    # cannot check indirect callees or the relocated table they read.
-    vtable = relocated_load(start + 0x140, 9)
-    setter = pointers.get(vtable + 0x18, 0)
-    store = pointers.get(vtable + 0x20, 0)
-    # The setter indexes the table by w2 and dispatches to the store, which
-    # writes x2 into the slot selected by w1 (16-byte stride).
-    if (not module.text_end <= vtable <= len(image) - 0x28
-            or not 0 < setter <= module.text_end - 24
-            or not 0 < store <= module.text_end - 12
-            or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
-            or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
-        raise MatchError('the scheduler period setter or its store does not match')
-    table = relocated_load(setter, 8)
-    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
-    if table < module.text_end or image[table:table + len(periods)] != periods:
-        raise MatchError('the first two scheduler periods are not 16,666,667 and 33,333,334 ns')
+    # 1. Scheduler constructor: initializes both period slots to 33,333,334 ns
+    # (0x01fca056), installs the scheduler pointer at [xB, #sched_off], and
+    # writes the scheduler vtable whose setter reads (16,666,667, 33,333,334) ns.
+    ctor_hits = []
+    for start, end in module.functions.items():
+        if end - start < 0x160:
+            continue
+        lo, hi = start // 4, end // 4
+        for idx in range(lo, hi - 16):
+            w0 = words[idx]
+            if (w0 & 0xffffffe0) != 0x52940ac0:  # movz wR, #0xa056
+                continue
+            r = w0 & 31
+            if r == 31 or words[idx + 1] != (0x72a03f80 | r):  # movk wR, #0x1fc, lsl #16
+                continue
+            # Find two consecutive `stp xzr, xR, [xB, #slot0]` / `#slot0+0x10`,
+            # followed by `add xR, xB, #(slot0-8)` and `str xR, [xB, #sched_off]`.
+            sched_off = None
+            vtable_scan = None
+            for j in range(idx + 2, min(idx + 20, hi - 4)):
+                wj = words[j]
+                if (wj & 0xffc07c1f) != (0xa900001f | (r << 10)):
+                    continue
+                b = (wj >> 5) & 31
+                imm7 = (wj >> 15) & 0x7f
+                if b == 31 or imm7 < 2 or words[j + 1] != (0xa900001f | ((imm7 + 2) << 15) | (r << 10) | (b << 5)):
+                    continue
+                slot0 = imm7 * 8
+                if words[j + 2] != (0x91000000 | ((slot0 - 8) << 10) | (b << 5) | r):
+                    continue
+                ws = words[j + 3]
+                if (ws & 0xffc003ff) != (0xf9000000 | (b << 5) | r):
+                    continue
+                sched_off = ((ws >> 10) & 0xfff) * 8
+                vtable_scan = j + 4
+                break
+            if sched_off is None or vtable_scan is None:
+                continue
+            vtable = 0
+            for k in range(vtable_scan, min(vtable_scan + 8, hi - 2)):
+                add_w = words[k + 2]
+                vreg = add_w & 31
+                if vreg < 31 and add_w == (0x91004000 | (vreg << 5) | vreg):  # add xV, xV, #0x10
+                    vt = relocated_load(k * 4, vreg)
+                    if vt:
+                        vtable = vt
+                        break
+            setter = pointers.get(vtable + 0x18, 0)
+            store = pointers.get(vtable + 0x20, 0)
+            if (not module.text_end <= vtable <= len(image) - 0x28
+                    or not 0 < setter <= module.text_end - 24
+                    or not 0 < store <= module.text_end - 12
+                    or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
+                    or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
+                continue
+            table = relocated_load(setter, 8)
+            periods = struct.pack('<QQ', 16_666_667, 33_333_334)
+            if table < module.text_end or image[table:table + len(periods)] != periods:
+                continue
+            orig = struct.pack('<II', w0, words[idx + 1]).hex()
+            patched = struct.pack('<II', 0x528a0560 | r, 0x72a01fc0 | r).hex()
+            ctor_hits.append((start, (idx * 4 - start, orig, patched,
+                                      'initialize both scheduler periods to 16,666,667 ns'), sched_off))
+            break
+    if len(ctor_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield scheduler constructor, found {len(ctor_hits)}')
+    ctor_fn, ctor_cut, sched_off = ctor_hits[0]
+
+    # 2. Both app period setters: 0x18-byte thunks in adjacent vtable slots
+    # reading [x0, #sched_off] and tail-calling vtable[1] (the period setter).
+    slots_by_target = {}
+    for slot, target in pointers.items():
+        if 0 < target < module.text_end:
+            slots_by_target.setdefault(target, []).append(slot)
+    ldr_sched = 0xf9400000 | ((sched_off // 8) << 10)
+    pres_hits, upd_hits = [], []
+    for start, end in module.functions.items():
+        if end - start != 0x18 or start not in slots_by_target:
+            continue
+        fws = words[start // 4:end // 4]
+        if fws[0] != ldr_sched or fws[1] != 0xf9400008 or fws[2] != 0xf9400503 or fws[5] != 0xd61f0060:
+            continue
+        pair = (fws[3], fws[4])
+        if set(pair) == {0x320003e2, 0x2a1f03e1}:  # mov w2, #1; mov w1, wzr (slot 0: presentation)
+            delta = 0xc if pair[0] == 0x320003e2 else 0x10
+            pres_hits.append((start, (delta, 'e2030032', '02008052', 'select the 60 Hz period for presentation')))
+        elif set(pair) == {0x320003e1, 0x320003e2}:  # mov w1, #1; mov w2, #1 (slot 1: updates)
+            delta = 0xc if pair[0] == 0x320003e2 else 0x10
+            upd_hits.append((start, (delta, 'e2030032', '02008052', 'select the 60 Hz period for updates')))
+    if len(pres_hits) != 1 or len(upd_hits) != 1:
+        raise MatchError(f'expected 1 presentation and 1 update period setter, found {len(pres_hits)} and {len(upd_hits)}')
+    pres_fn, pres_cut = pres_hits[0]
+    upd_fn, upd_cut = upd_hits[0]
+    if not any(abs(a - b) == 8 for a in slots_by_target[pres_fn] for b in slots_by_target[upd_fn]):
+        raise MatchError('presentation and update period setters are not adjacent vtable entries')
+
+    # 3. .bseq sequence clock: checks 5 pause slots against FNV-1a offset basis
+    # 0xcbf29ce484222645, resets a negative tick counter to 0, otherwise adds 2.
+    # Counter offset moved from +0x7a0 (1.0.0) to +0x7a4 (1.3.2).
+    clock_hits = []
+    for start, end in module.functions.items():
+        if not (0x58 <= end - start <= 0x80):
+            continue
+        fws = words[start // 4:end // 4]
+        hreg = None
+        for i in range(len(fws) - 3):
+            if (fws[i] & 0xffffffe0) == 0xd284c8a0:  # movz xH, #0x2645
+                h = fws[i] & 31
+                if (h < 31 and fws[i + 1] == (0xf2b08440 | h)
+                        and fws[i + 2] == (0xf2d39c80 | h)
+                        and fws[i + 3] == (0xf2f97e40 | h)):
+                    hreg = h
+                    break
+        if hreg is None:
+            continue
+        # Verify 5 consecutive 8-byte pause slot checks comparing against xH.
+        pause_offs = []
+        for i in range(len(fws) - 2):
+            wi = fws[i]
+            if (wi & 0xffc003e0) == 0xf9400000:  # ldr xR, [x0, #p]
+                pr = wi & 31
+                if pr < 31 and pr != hreg:
+                    # cmp xR, xH follows immediately (or after the 4-word FNV load on slot 0)
+                    for k in (i + 1, i + 5):
+                        if (k + 1 < len(fws)
+                                and fws[k] == (0xeb00001f | (hreg << 16) | (pr << 5))
+                                and (fws[k + 1] & 0xff00001f) == 0x54000001):  # b.ne
+                            pause_offs.append(((wi >> 10) & 0xfff) * 8)
+                            break
+        if len(pause_offs) != 5 or pause_offs != [pause_offs[0] + 8 * k for k in range(5)]:
+            continue
+        # Tail: ldr wC, [x0, #cnt]; tbnz wC, #31, reset; add wC, wC, #2; str wC, [x0, #cnt]; ret
+        for i in range(len(fws) - 6):
+            wl = fws[i]
+            if (wl & 0xffc003e0) != 0xb9400000:
+                continue
+            c = wl & 31
+            cnt_imm = (wl >> 10) & 0xfff
+            cnt_off = cnt_imm * 4
+            if c == 31 or cnt_off >= pause_offs[0]:
+                continue
+            wt = fws[i + 1]
+            if (wt & 0xfff8001f) != (0x37f80000 | c):  # tbnz wC, #31, reset
+                continue
+            reset_idx = i + 1 + _signed((wt >> 5) & 0x3fff, 14)
+            add_orig = 0x11000800 | (c << 5) | c
+            add_new = 0x11000400 | (c << 5) | c
+            if (fws[i + 2] == add_orig
+                    and fws[i + 3] == (0xb9000000 | (cnt_imm << 10) | c)
+                    and fws[i + 4] == 0xd65f03c0
+                    and 0 <= reset_idx < len(fws) - 1
+                    and fws[reset_idx] == (0xb900001f | (cnt_imm << 10))
+                    and fws[reset_idx + 1] == 0xd65f03c0):
+                clock_hits.append((start, ((i + 2) * 4, struct.pack('<I', add_orig).hex(),
+                                           struct.pack('<I', add_new).hex(),
+                                           'advance .bseq cutscenes by one 60 Hz tick per update at 60 fps')))
+                break
+    if len(clock_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield .bseq sequence clock, found {len(clock_hits)}')
+    clock_fn, clock_cut = clock_hits[0]
+
+    # 4. Material animation evaluator: computes frintz s9, s8 once, then selects
+    # fractional vs whole frame via fcsel s0, s8, s9, eq for float and vector tracks.
+    # At 60 fps, forcing whole-frame evaluation on float tracks keeps 30 Hz atlas
+    # flipbooks (TranslateV0/TranslateU0) from sampling between texture rows.
+    eval_hits = []
+    for start, end in module.functions.items():
+        if not (0x140 <= end - start <= 0x280):
+            continue
+        fws = words[start // 4:end // 4]
+        if 0x1e25c109 not in fws:  # frintz s9, s8
+            continue
+        if not any((w & 0xff007fff) == 0x6d0023e9 for w in fws[:8]):  # stp d9, d8, [sp, ...] (s9 callee-saved)
+            continue
+        frint_idx = list(fws).index(0x1e25c109)
+        fcsels = [
+            i for i in range(frint_idx + 1, len(fws))
+            if fws[i] == 0x1e290d00  # fcsel s0, s8, s9, eq
+            and 0x39414288 in fws[max(frint_idx, i - 4):i]  # ldrb w8, [x20, #0x50]
+            and 0x7100011f in fws[max(frint_idx, i - 4):i]  # cmp w8, #0
+        ]
+        if len(fcsels) != 2:
+            continue
+        flt_idx, vec_idx = fcsels
+        flt_tail = fws[flt_idx + 1:min(flt_idx + 25, len(fws))]
+        vec_tail = fws[vec_idx + 1:min(vec_idx + 25, len(fws))]
+        if (0xd63f0100 in flt_tail and 0xbd005680 in flt_tail        # blr x8; str s0, [x20, #0x54]
+                and 0xd63f0100 in vec_tail and 0x3d801a80 in vec_tail):  # blr x8; str q0, [x20, #0x60]
+            eval_hits.append((start, (flt_idx * 4, '000d291e', '2041201e',
+                                      'sample material float tracks on whole 30 Hz frames at 60 fps')))
+    if len(eval_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield material evaluator, found {len(eval_hits)}')
+    eval_fn, eval_cut = eval_hits[0]
+
+    return [
+        (ctor_fn, [ctor_cut]),
+        (pres_fn, [pres_cut]),
+        (upd_fn, [upd_cut]),
+        (clock_fn, [clock_cut]),
+        (eval_fn, [eval_cut]),
+    ]
 
 
-# Both profiles opt in. Initialize both periods before the app can select
-# them again, then select the existing 60 Hz entry for each slot when
-# DM_FPS_TARGET=60 (the profile default); 30 or 0 runs the original 30 Hz code.
+# Both profiles opt in. At DM_FPS_TARGET=60 (the profile default), select the
+# native 60 Hz scheduler periods, step the .bseq cutscene clock by 1 tick per
+# update instead of 2, and evaluate material float tracks on whole 30 Hz frames
+# so texture-atlas flipbooks do not sample between rows. At 30 or 0, every site
+# runs its original 30 Hz instruction unchanged.
 sword_shield_scheduler = {
-    'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'name': 'Pokémon Sword and Shield 60 Hz scheduler and cutscenes',
     'fps_60': True,
-    'functions': [
-        {
-            'size': 0x3d8,
-            'fingerprints': ['bba2a1a33bbf5132b3399a5af36ff789bae05dc21b802bb57fb4320c06235460'],
-            'check': check_sword_shield_period_table,
-            'cuts': [(0x104, 'c90a9452893fa072', '69058a52c91fa072', 'initialize both scheduler periods to 16,666,667 ns')],
-        },
-        {
-            # Slot 0 determines the requested NVN present interval.
-            'size': 0x18,
-            'fingerprints': ['17049856cc31953040a4ccaa7b9b1748f10c1bc2ad398056b5e876c873b7a23d'],
-            'cuts': [(0xc, 'e2030032', '02008052', 'select the 60 Hz period for presentation')],
-        },
-        {
-            # Slot 1 supplies the update period in the existing 30 Hz animation units.
-            'size': 0x18,
-            'fingerprints': ['d7d4852003ea66eec39133cff3488bc94c596299dea9741185c9ad59d9b57515'],
-            'cuts': [(0x10, 'e2030032', '02008052', 'select the 60 Hz period for updates')],
-        },
-    ],
+    'locate': _locate_sword_shield_scheduler,
 }
 
 sword_shield_scheduler_binding = [{
     'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine',
-    'why': 'The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.',
+    'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code',
+    'why': 'Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.',
 }]
+
+
+_swsh_half_tick = struct.pack(
+    '<5I',
+    0x6b08013f,  # cmp w9, w8          (elapsed < duration?)
+    0x7a40b820,  # ccmp w1, #0, #0, lt (if elapsed < duration, test step == 0; else Z=0)
+    0x0b090129,  # add w9, w9, w9      (2 * elapsed)
+    0x1a891529,  # cinc w9, w9, eq     (+1 iff elapsed < duration && step == 0)
+    0x1e02fd20,  # scvtf s0, w9, #1    (convert with 1 fractional bit; t stays <= 1.0)
+).hex()
+
+_swsh_autowait_60 = struct.pack(
+    '<6I',
+    0x12001c49,  # and w9, w2, #0xff
+    0x0b090129,  # add w9, w9, w9
+    0x7103f93f,  # cmp w9, #0xfe       (cap at 254 so u8 counter > limit cannot wrap)
+    0x52801fca,  # mov w10, #0xfe
+    0x1a898149,  # csel w9, w10, w9, hi
+    0x39028809,  # strb w9, [x0, #0xa2]
+).hex()
+
+_swsh_text_speed_tables = {
+    (2, 1, 0, 0),    # 60 fps wait frames (Slow, Normal, Fast, Instant)
+    (1, 0, 0, 0),    # 30 fps wait frames
+    (2, 2, 2, 255),  # 60 fps CJK chars/update
+    (1, 1, 1, 255),  # 60 fps Latin chars/update
+    (2, 2, 4, 255),  # 30 fps CJK chars/update
+    (1, 1, 3, 255),  # 30 fps Latin chars/update
+}
+
+
+def _swsh_branch_target(words, off):
+    w = words[off // 4]
+    if (w & 0x7c000000) == 0x14000000:
+        return off + _signed(w & 0x3ffffff, 26) * 4
+    return None
+
+
+def _find_sword_shield_tasks(module):
+    """Locate Sword/Shield's Task constructor, KillTask, all 22 curve evaluators, and all 5 w1-ignoring counted battle tasks."""
+    words = module.text
+    pointers = got_values(module.image)
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    # Task::Task (0x48 bytes): zeros [x19, #0x78], [x19, #0x6d..+0x74] via stur, and [x19, #0x60..+0x6f].
+    tctor_hits = []
+    for start, end in module.functions.items():
+        if end - start != 0x48:
+            continue
+        fws = words[start // 4:end // 4]
+        for i in range(len(fws) - 1):
+            if fws[i] == 0xf806d27f and fws[i + 1] == 0xa9067e7f and 0xf9003e7f in fws:
+                tctor_hits.append((start, i * 4))
+                break
+    if len(tctor_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield Task constructor, found {len(tctor_hits)}')
+    tctor, tctor_stur_off = tctor_hits[0]
+
+    # Collect every Task subclass's virtual Update(this, step) at vtable slot +0x38 (symbol + 0x48).
+    upd_fns = set()
+    for off in range(0, module.text_end, 4):
+        if _swsh_branch_target(words, off) != tctor:
+            continue
+        fn = fn_of(off)
+        if fn is None:
+            continue
+        fe = module.functions[fn]
+        for p in range(fn, fe - 8, 4):
+            pg = adrp(words[p // 4], p)
+            ld = ldr64(words[(p + 4) // 4])
+            if pg and ld and pg[0] == ld[1]:
+                vt = pointers.get(pg[1] + ld[2], 0)
+                if vt >= module.text_end:
+                    u = pointers.get(vt + 0x48, 0)
+                    if 0 < u < module.text_end and u in module.functions:
+                        upd_fns.add(u)
+
+    kill_cands = {
+        s for s, e in module.functions.items()
+        if e - s == 0xc
+        and words[s // 4] in (0x52800028, 0x320003e8)  # mov w8, #1
+        and words[s // 4 + 1] == 0x3901d008            # strb w8, [x0, #0x74]
+        and words[s // 4 + 2] == 0xd65f03c0            # ret
+    }
+
+    # Curve tasks: clamp elapsed += step (w1) against duration (w8), store, then scvtf s0, w9; scvtf s1, w8.
+    curves = []
+    kill_counts = {}
+    for u in sorted(upd_fns):
+        ue = module.functions[u]
+        fws = words[u // 4:ue // 4]
+        for j in range(min(24, len(fws) - 6)):
+            if (fws[j] == 0x6b09011f                         # cmp w8, w9
+                    and fws[j + 1] == 0xaa0003f3             # mov x19, x0
+                    and fws[j + 2] == 0x1a89b109             # csel w9, w8, w9, lt
+                    and (fws[j + 3] & 0xffc003ff) == 0xb9000009  # str w9, [x0, #elapsed]
+                    and (fws[j + 4] & 0xff00001f) == 0x34000008  # cbz w8, ...
+                    and fws[j + 5] == 0x1e220120             # scvtf s0, w9
+                    and fws[j + 6] == 0x1e220101             # scvtf s1, w8
+                    and j > 0
+                    and (fws[j - 1] in (0x0b010109, 0x0b010129)
+                         or (j > 1 and fws[j - 2] in (0x0b010109, 0x0b010129)))):
+                curves.append((u, (j + 5) * 4))
+                for k in range(len(fws)):
+                    t = _swsh_branch_target(words, u + k * 4)
+                    if t in kill_cands:
+                        kill_counts[t] = kill_counts.get(t, 0) + 1
+                break
+    if len(curves) < 20 or len(kill_counts) != 1:
+        raise MatchError(f'expected Sword/Shield curve tasks and unique KillTask, found {len(curves)} curves and {len(kill_counts)} KillTask')
+    kill_fn, = kill_counts
+    curve_set = {u for u, _ in curves}
+
+    def reads_w1_early(fws):
+        for w in fws[:25]:
+            if ((w & 0xfffffc00) in (0x0b010000, 0x4b010000)      # add/sub wD, wN, w1
+                    or (w & 0xffe0ffe0) == 0x2a0103e0              # mov wD, w1
+                    or (w & 0x7e00001f) == 0x34000001              # cbz/cbnz w1
+                    or (w & 0xffc0001f) == 0xb9000001):            # str w1, [...]
+                return True
+        return False
+
+    # w1-ignoring frame-counted tasks: call KillTask, ignore w1, and increment internal frame counters (+1).
+    counted = []
+    for u in sorted(upd_fns - curve_set):
+        ue = module.functions[u]
+        fws = words[u // 4:ue // 4]
+        if not any(_swsh_branch_target(words, u + k * 4) == kill_fn for k in range(len(fws))):
+            continue
+        if reads_w1_early(fws):
+            continue
+        if not any((w & 0xfffffc00) == 0x11000400 for w in fws):  # add wD, wN, #1
+            continue
+        w0 = int(fws[0])
+        if _relative(w0) or _pc_relative(w0):
+            raise MatchError(f'w1-ignoring battle task {u:#x} starts with non-position-independent word {w0:#x}')
+        counted.append((u, w0))
+    if len(counted) != 5:
+        raise MatchError(f'expected 5 w1-ignoring frame-counted Sword/Shield battle tasks, found {len(counted)}')
+    return tctor, tctor_stur_off, curves, counted
+
+
+def _locate_sword_shield_ui_and_curves(module):
+    """Locate Sword/Shield's native 60 fps text speed selector, auto-wait setter, menu repeat timer and 22 Task curve evaluators."""
+    image = module.image
+    words = module.text
+
+    # 1. Native 60 fps text speed selector (SetTextSpeed): tail-calls the 5-word SetSpeed leaf
+    #    and selects between Game Freak's own 30 fps and 60 fps wait/char tables via w2.
+    set_speed_hits = [
+        s for s, e in module.functions.items()
+        if e - s == 0x14 and list(words[s // 4:e // 4]) == [0x39027401, 0x39029401, 0x39029002, 0x39029802, 0xd65f03c0]
+    ]
+    if len(set_speed_hits) != 1:
+        raise MatchError(f'expected 1 MsgPrint SetSpeed leaf, found {len(set_speed_hits)}')
+    set_speed = set_speed_hits[0]
+
+    sts_hits = []
+    for s, e in module.functions.items():
+        if e - s < 0x80 or _swsh_branch_target(words, e - 4) != set_speed:
+            continue
+        fws = words[s // 4:e // 4]
+        # Verify `and w8, w2, #1; mov w20, w2` and `strh w8, [x0, #0x19c]` and all 6 rodata tables.
+        pair_off = None
+        for i in range(len(fws) - 1):
+            if fws[i] == 0x12000048 and fws[i + 1] == 0x2a0203f4:
+                pair_off = i * 4
+                break
+        if pair_off is None or 0x79033808 not in fws:  # strh w8, [x0, #0x19c]
+            continue
+        tables = set()
+        for off in range(s, e - 4, 4):
+            tgt = adrp_add_target(image, off)
+            if tgt is not None and module.text_end <= tgt <= len(image) - 16:
+                tables.add(struct.unpack_from('<4I', image, tgt))
+        if not _swsh_text_speed_tables <= tables:
+            continue
+        sts_hits.append((s, (pair_off, '48000012f403022a', '2800805234008052',
+                             'select the built-in 60 fps message speed tables and wait-timer rate')))
+    if len(sts_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield SetTextSpeed, found {len(sts_hits)}')
+    sts_fn, sts_cut = sts_hits[0]
+
+    # 2. MsgPrint auto-advance wait setter (SetAutoWait): double the u8 wait limit at 60 fps, capped at 254.
+    autowait_hits = [
+        s for s, e in module.functions.items()
+        if e - s == 0x18 and list(words[s // 4:e // 4]) == [0x71000c3f, 0x5400008c, 0xb9009001, 0x39028802, 0x39028c1f, 0xd65f03c0]
+    ]
+    if len(autowait_hits) != 1:
+        raise MatchError(f'expected 1 MsgPrint SetAutoWait, found {len(autowait_hits)}')
+    autowait_fn = autowait_hits[0]
+    autowait_cut = (0xc, '02880239', _swsh_autowait_60, 'double auto-advance message wait frames at 60 fps (capped at 254)')
+
+    # 3. Held-input repeat timer constructor (10-frame delay, 3-frame interval -> 20 / 6 at 60 fps).
+    mr_hits = []
+    for s, e in module.functions.items():
+        if e - s != 0x24:
+            continue
+        fws = words[s // 4:e // 4]
+        if (fws[2] == 0xd2800149 and fws[3] == 0xf2c00069 and fws[5] == 0xa9002408
+                and fws[6] == 0x52800148 and fws[7] == 0xb9001008 and fws[8] == 0xd65f03c0):
+            mr_hits.append((s, [
+                (0x8, '490180d26900c0f2', '890280d2c900c0f2', 'repeat held input after 20 updates, then every 6 at 60 fps'),
+                (0x18, '48018052', '88028052', 'initialize the live input repeat countdown to 20 at 60 fps'),
+            ]))
+    if len(mr_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield input repeat constructor, found {len(mr_hits)}')
+    mr_fn, mr_cuts = mr_hits[0]
+
+    # 4. All 22 Task curve evaluators: sample half a tick ahead on zero-step 60 Hz updates (clamped to <= 1.0).
+    _, _, curves, _ = _find_sword_shield_tasks(module)
+
+    return [
+        (sts_fn, [sts_cut]),
+        (autowait_fn, [autowait_cut]),
+        (mr_fn, mr_cuts),
+        *[(fn, [(delta, '2001221e', _swsh_half_tick, 'sample task motion curve at clamped half ticks on zero steps')])
+          for fn, delta in curves],
+    ]
+
+
+sword_shield_ui_and_curves = {
+    'name': 'Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves',
+    'fps_60': True,
+    'locate': _locate_sword_shield_ui_and_curves,
+}
+
+
+def _locate_sword_shield_battle_timing(module):
+    """Locate Sword/Shield's battle .bseq reader, battle update task-list dispatches, Task constructor and 5 w1-ignoring battle tasks."""
+    words = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    # 1. Battle .bseq reader: advances its sequence twice per 30 Hz update (`bl tick; ...; b tick`).
+    reader_hits = []
+    for s, e in module.functions.items():
+        if not (0xb0 <= e - s <= 0x120):
+            continue
+        fws = words[s // 4:e // 4]
+        for i in range(len(fws) - 5):
+            if (fws[i] & 0xfc000000) != 0x94000000 or (fws[i + 4] & 0xfc000000) != 0x14000000:
+                continue
+            t1 = _swsh_branch_target(words, s + i * 4)
+            t2 = _swsh_branch_target(words, s + (i + 4) * 4)
+            if (t1 is not None and t1 == t2 and t1 in module.functions
+                    and list(words[t1 // 4:t1 // 4 + 3]) == [0x39462008, 0x34000048, 0xd65f03c0]
+                    and fws[i + 1] == 0xf9400e60 and fws[i + 2] == 0xa9417bfd and fws[i + 3] == 0xf84207f3):
+                reader_hits.append((s, i * 4, t1))
+    if len(reader_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield battle .bseq reader, found {len(reader_hits)}')
+    reader, reader_bl_off, tick = reader_hits[0]
+
+    # 2. Battle update: sole caller of reader, dispatching all three battle task lists with `mov w1, #1`.
+    upd_hits = []
+    for off in range(0, module.text_end, 4):
+        if (words[off // 4] & 0xfc000000) == 0x94000000 and _swsh_branch_target(words, off) == reader:
+            ufn = fn_of(off)
+            if ufn is not None:
+                upd_hits.append(ufn)
+    if len(upd_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield battle update calling reader, found {len(upd_hits)}')
+    update = upd_hits[0]
+    ue = module.functions[update]
+    ufws = words[update // 4:ue // 4]
+    toggle_off = None
+    for i in range(min(10, len(ufws) - 1)):
+        if ufws[i] == 0xaa0003f3 and (ufws[i + 1] & 0xfc000000) == 0x94000000:  # mov x19, x0; bl ...
+            toggle_off = i * 4
+            break
+    if toggle_off is None:
+        raise MatchError('battle update prologue mov x19, x0 not found')
+    utl_sites = []
+    utl_targets = set()
+    for i in range(len(ufws) - 2):
+        if ufws[i] == 0x320003e1 and ufws[i + 1] == 0xaa1403e0 and (ufws[i + 2] & 0xfc000000) == 0x94000000:
+            t = _swsh_branch_target(words, update + (i + 2) * 4)
+            if t is not None:
+                utl_sites.append(i * 4)
+                utl_targets.add(t)
+    if len(utl_sites) != 3 or len(utl_targets) != 1:
+        raise MatchError(f'expected 3 battle UpdateTaskList dispatches to one target, found {len(utl_sites)} / {len(utl_targets)}')
+
+    # 3. Task::Task and the 5 w1-ignoring frame-counted battle tasks.
+    tctor, tctor_stur_off, _, counted = _find_sword_shield_tasks(module)
+
+    found = {
+        'toggle_off': toggle_off,
+        'list_offs': tuple(utl_sites),
+        'reader_bl_off': reader_bl_off,
+        'task_ctor_off': tctor_stur_off,
+        'counted_words': tuple(w0 for _, w0 in counted),
+    }
+    others = {'reader': reader, 'tick': tick, 'task_ctor': tctor}
+    for i, (fn, _) in enumerate(counted):
+        others[f'counted_{i}'] = fn
+    return update, found, others
+
+
+def _sword_shield_battle_timing_stub(ctx):
+    fps_mode = getattr(ctx, 'fps_mode', 0)
+    if not fps_mode:
+        return
+    f = ctx.found
+    scratch = ctx.scratch
+    fps_lo = fps_mode & 0xfff
+    scr_lo = scratch & 0xfff
+
+    # 1. Zero Task padding bytes +0x75..+0x77 in Task::Task (`stur xzr, [x19, #0x6d]` -> `str xzr, [x19, #0x70]`).
+    tctor_site = ctx.others['task_ctor'] + f['task_ctor_off']
+    ctx.site(tctor_site, '7fd206f8')
+    ctx.put(tctor_site, [0xf9003a7f], 'zero Task padding (+0x75..+0x77) for first-tick tracking')
+
+    # 2. Battle .bseq reader: skip the first `bl tick` at 60 fps so the tail `b tick` advances 1 tick per frame.
+    reader_site = ctx.others['reader'] + f['reader_bl_off']
+    tick = ctx.others['tick']
+    ctx.site(reader_site, nso_asm.BL(reader_site, tick).to_bytes(4, 'little').hex())
+    r_entry = ctx.here()
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
+    ctx.emit(0x39400210 | (fps_lo << 10))                   # ldrb w16, [x16, #fps_lo]
+    ctx.emit(nso_asm.CBNZW(16, ctx.here(), ctx.here() + 8)) # 60 fps -> ret
+    ctx.emit(nso_asm.B(ctx.here(), tick))                   # 30 fps -> tail-call tick
+    ctx.emit(0xd65f03c0)                                    # ret
+    ctx.put(reader_site, [nso_asm.BL(reader_site, r_entry)], 'advance battle .bseq sequence once per frame at 60 fps')
+
+    # 3. Battle update: toggle 1-byte step parity in scratch at 60 fps (always 1 at 30 fps).
+    tog_site = ctx.base + f['toggle_off']
+    ctx.site(tog_site, 'f30300aa')
+    tog_entry = ctx.here()
+    ctx.emit(0xaa0003f3)                                    # mov x19, x0 (original)
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
+    ctx.emit(0x39400210 | (fps_lo << 10))                   # ldrb w16, [x16, #fps_lo]
+    cbz_pc = ctx.here()
+    ctx.emit(nso_asm.CBNZW(16, cbz_pc, cbz_pc + 24) ^ 0x01000000)  # cbz w16, mode_30
+    ctx.emit(nso_asm.ADRP(17, ctx.here(), scratch))
+    ctx.emit(0x39400230 | (scr_lo << 10))                   # ldrb w16, [x17, #scr_lo]
+    ctx.emit(0x52000210)                                    # eor w16, w16, #1
+    ctx.emit(0x39000230 | (scr_lo << 10))                   # strb w16, [x17, #scr_lo]
+    ctx.emit(nso_asm.B(ctx.here(), tog_site + 4))
+    # mode_30:
+    ctx.emit(nso_asm.ADRP(17, ctx.here(), scratch))
+    ctx.emit(0x52800030)                                    # mov w16, #1
+    ctx.emit(0x39000230 | (scr_lo << 10))                   # strb w16, [x17, #scr_lo]
+    ctx.emit(nso_asm.B(ctx.here(), tog_site + 4))
+    ctx.put(tog_site, [nso_asm.B(tog_site, tog_entry)], 'toggle alternating 0/1 battle task step at 60 fps')
+
+    # 4. Feed the frame's step parity (0/1 at 60 fps, always 1 at 30 fps) to all three battle task lists.
+    for loff in f['list_offs']:
+        lsite = ctx.base + loff
+        ctx.site(lsite, 'e1030032')                         # mov w1, #1
+        l_entry = ctx.here()
+        ctx.emit(nso_asm.ADRP(16, ctx.here(), scratch))
+        ctx.emit(0x39400201 | (scr_lo << 10))               # ldrb w1, [x16, #scr_lo]
+        ctx.emit(nso_asm.B(ctx.here(), lsite + 4))
+        ctx.put(lsite, [nso_asm.B(lsite, l_entry)], 'pass alternating 0/1 step to battle task list at 60 fps')
+
+    # 5. Guard all 5 w1-ignoring frame-counted battle tasks: always run their first tick immediately on spawn
+    #    (avoiding a 1-frame uninitialized pop), then run only on non-zero steps (30 Hz at 60 fps, every frame at 30 fps).
+    for i, w0 in enumerate(f['counted_words']):
+        fn = ctx.others[f'counted_{i}']
+        ctx.site(fn, w0.to_bytes(4, 'little').hex())
+        g_entry = ctx.here()
+        run_pc = g_entry + 12
+        skip_pc = g_entry + 28
+        ctx.emit(nso_asm.CBNZW(1, ctx.here(), run_pc))      # cbnz w1, run
+        ctx.emit(0x3941d410)                                # ldrb w16, [x0, #0x75]
+        ctx.emit(nso_asm.CBNZW(16, ctx.here(), skip_pc))    # cbnz w16, skip
+        # run:
+        ctx.emit(0x52800030)                                # mov w16, #1
+        ctx.emit(0x3901d410)                                # strb w16, [x0, #0x75]
+        ctx.emit(w0)                                        # original first instruction
+        ctx.emit(nso_asm.B(ctx.here(), fn + 4))
+        # skip:
+        ctx.emit(0xd65f03c0)                                # ret
+        ctx.put(fn, [nso_asm.B(fn, g_entry)], 'pace w1-ignoring battle task to 30 Hz after its initial tick')
+
+
+sword_shield_battle_timing = {
+    'name': 'Pokémon Sword and Shield 60 Hz battle sequence and task pacing',
+    'anchor': 'the battle .bseq reader, battle update task lists and Task hierarchy',
+    'locate': _locate_sword_shield_battle_timing,
+    'stub': _sword_shield_battle_timing_stub,
+    'others': ('reader', 'tick', 'task_ctor', 'counted_0', 'counted_1', 'counted_2', 'counted_3', 'counted_4'),
+    'scratch': 8,
+    'reviewed': [{
+        'toggle_off': 0x14,
+        'list_offs': (0x7c, 0xd4, 0x1d4),
+        'reader_bl_off': 0xb8,
+        'task_ctor_off': 0x20,
+        'counted_words': (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb),
+    }],
+}
+
+sword_shield_timing_binding = [
+    *sword_shield_scheduler_binding,
+    {
+        'what': sword_shield_ui_and_curves['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match SetTextSpeed (verifying all 6 native 30/60 fps tables), SetAutoWait, input repeat and all 22 Task curve evaluators structurally with zero false positives across unrelated titles',
+        'why': 'Sword and Shield hardcode the 30 fps flag in SetTextSpeed callers (despite shipping native 60 fps text tables and wait-timer mode), count auto-wait and input repeat in 30 Hz updates, and convert integer Task ticks to float curves.',
+    },
+    {
+        'what': sword_shield_battle_timing['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally',
+        'why': 'The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.',
+    },
+]
+
+
+def _swsh_path_counter(module, pointers, primary, secondary, subobject, retain_slot, release_slot):
+    """Follow both virtual calls on the constructed path, including Release's final dispatch."""
+    def body(address, size):
+        if not address or module.functions.get(address) != address + size:
+            raise MatchError('unexpected path reference method')
+        return list(module.text[address // 4:(address + size) // 4])
+
+    retain = pointers.get(secondary + retain_slot)
+    release = pointers.get(secondary + release_slot)
+    inc, dec = body(retain, 24), body(release, 48)
+    counter = _dec_add_x_imm(inc[0])
+    if not counter or counter[1] != 0:
+        raise MatchError('path retain does not address a field of this')
+    bias = counter[2]
+    saved = dec[0] & 31
+    if (bias < 8 or bias % 4 or subobject + bias >= 4096 or saved in (0, 31)
+            or dec[:3] != [nso_asm.MOVX(saved, 0), nso_asm.SUBI(0, 0, subobject), nso_asm.ADDI(saved, saved, bias)]):
+        raise MatchError('path retain and release disagree on the object or count')
+    for address, loop, operation in ((counter[0], inc[1:5], 0x11000400), (saved, dec[3:7], 0x71000400)):
+        value, status = loop[0] & 31, (loop[2] >> 16) & 31
+        registers = {address, value, status}
+        if (len(registers) != 3 or min(registers) == 0 or max(registers) >= 18
+                or loop != [0x885ffc00 | address << 5 | value, operation | value << 5 | value,
+                            0x8800fc00 | status << 16 | address << 5 | value, nso_asm.CBNZW(status, 12, 0)]):
+            raise MatchError('expected an exclusive path reference increment or decrement')
+    table, target = dec[8] & 31, ldr64(dec[9])
+    if (inc[-1] != 0xd65f03c0 or dec[-1] != 0xd65f03c0 or dec[7] != 0x54000081  # b.ne ret
+            or table in (0, 31) or dec[8] != nso_asm.LDRX(table, 0) or not target or target[1] != table
+            or target[0] in (0, 31) or dec[10] != nso_asm.BR(target[0])):
+        raise MatchError('missing path final release dispatch')
+    return subobject + bias, pointers.get(primary + target[2])
+
+
+def _swsh_path_tables(module, pointers, ctor, subobject):
+    """Pair the two vptrs written from one relocated table with the zeroed count."""
+    words, writes = _fn_written_regs(module, ctor, module.functions[ctor])
+
+    def definition(register, before):
+        return next((pos for pos in range(before - 1, -1, -1) if register in writes[pos]), None)
+
+    def vptr(register, before):
+        pos = definition(register, before)
+        add = _dec_add_x_imm(words[pos]) if pos is not None else None
+        if add:
+            source = definition(add[1], pos)
+            if source:
+                page, load = adrp(words[source - 1], ctor + 4 * (source - 1)), ldr64(words[source])
+                if page and load and load[:2] == (add[1], page[0]):
+                    return pointers.get(page[1] + load[2]), add[2]
+        return None, None
+
+    tables = []
+    for index, store in enumerate(words):
+        owner = (store >> 5) & 31
+        if store != nso_asm.STRX(store & 31, owner, subobject // 8):
+            continue
+        saved = definition(owner, index)
+        if saved is None or words[saved] != nso_asm.MOVX(owner, 0):
+            continue
+        base, secondary = vptr(store & 31, index)
+        if not base:
+            continue
+        for pos in range(saved + 1, index):
+            zero, pair = words[pos], words[pos + 1]
+            if (zero & 0xffc003ff != 0xb900001f | owner << 5
+                    or pair != nso_asm.STP(pair & 31, (pair >> 10) & 31, owner, 0)):
+                continue
+            other, primary = vptr(pair & 31, pos + 1)
+            if base == other and primary is not None:
+                tables.append((base + primary, base + secondary, ((zero >> 10) & 0xfff) * 4))
+    if len(tables) != 1:
+        raise MatchError('expected a unique path constructor with two related vtables')
+    primary, secondary, count = tables[0]
+    if not (module.text_end <= primary < secondary - 16 < len(module.image) - 8) or struct.unpack_from('<q', module.image, secondary - 16)[0] != -subobject:
+        raise MatchError('path secondary vtable has a different offset to top')
+    return primary, secondary, count
+
+
+def _swsh_path_lock(function, before, unlock):
+    """Require the same manager lock around table lookup and erasure."""
+    words, writes = _fn_written_regs(function.module, function.start, function.end)
+    end = (unlock - function.start) // 4
+    if not 0 < end <= len(words) - 3:
+        raise MatchError('path unlock outside function')
+    load, store, retry = words[end:end + 3]
+    lock, status = (load >> 5) & 31, (store >> 16) & 31
+    if (not 19 <= lock <= 28 or load != 0xc85f7c1f | lock << 5 or store != 0xc800fc1f | status << 16 | lock << 5
+            or retry != nso_asm.CBNZW(status, 8, 0)):
+        raise MatchError('missing path unlock loop')
+    owners = _entry_x0_regs(words, writes)
+    for index in range(before - 4):
+        add = _dec_add_x_imm(words[index])
+        if not add or add[0] != lock or add[1] not in owners[index]:
+            continue
+        test, busy, take, retry = words[index + 1:index + 5]
+        if (test & ~31 == 0xc85ffc00 | lock << 5 and busy & 0xff00001f == 0xb5000000 | (test & 31)
+                and take & 0xffe0ffe0 == 0xc8007c00 | lock << 5 and retry == nso_asm.CBNZW((take >> 16) & 31, 12, 0)
+                and not any(lock in changed for changed in writes[index + 1:end])):
+            return add[2], add[1], writes
+    raise MatchError('missing path table lock')
+
+
+def _swsh_path_lookup_flow(lookup, hit, miss, tail, output):
+    """The miss must replace the same table entry and preserve the caller's result pointer."""
+    words = lookup.words
+    lock, manager, writes = _swsh_path_lock(lookup, hit - 4, lookup.start + tail * 4)
+
+    def definition(register, before):
+        for pos in range(before - 1, -1, -1):
+            if register in writes[pos]:
+                return pos
+        raise MatchError('missing path argument')
+
+    # Both find-or-insert calls pass the same manager member and stack key in x0/x1.
+    first, second = hit - 4, tail - 2
+    table = _dec_mov_x(words[definition(0, first)])
+    key = _dec_add_x_imm(words[definition(1, first)])
+    if (not table or not key or key[:2] != (1, 31) or not 19 <= table[1] <= 28
+            or _dec_mov_x(words[definition(0, second)]) != table or _dec_add_x_imm(words[definition(1, second)]) != key):
+        raise MatchError('path lookup and insertion do not use the same table and key')
+    source = definition(table[1], first)
+    member = _dec_add_x_imm(words[source])
+    if not member or member[1] != manager or source != definition(table[1], second):
+        raise MatchError('path table address changed before insertion')
+    saved = definition(output, tail - 3)
+    if words[saved] != nso_asm.MOVX(output, 8) or any(8 in changed for changed in writes[:saved]):
+        raise MatchError('path lookup lost the indirect result pointer')
+
+    # The expired path rejoins a null miss with a stale x0 and the stub's x8-x10.
+    # Require fresh arguments before the first call, which kills the scratch registers.
+    live = {0, 8, 9, 10}
+    for pos, ins in enumerate(lookup._decoded()[miss:tail], miss):
+        if words[pos] & 0xfc000000 == 0x94000000 and not live.intersection((0, 8)):
+            return lock
+        if _is_branch_or_ret(words[pos]):
+            break
+        reads, _ = ins.regs_access()
+        if any(_reg_num(ins.reg_name(reg)) in live for reg in reads):
+            break
+        live -= writes[pos]
+        if not live:
+            return lock
+    raise MatchError('path miss may consume registers changed by the hit stub')
+
+
+def _swsh_path_erase(module, destroy, lock, find):
+    if destroy not in module.functions:
+        raise MatchError('missing path destructor')
+    destructor, written = _fn_written_regs(module, destroy, module.functions[destroy])
+    calls = [(pos, _bl_target(word, destroy + 4 * pos)) for pos, word in enumerate(destructor) if word & 0xfc000000 == 0x94000000]
+    if len(calls) != 1 or calls[0][0] < 2 or calls[0][1] not in module.functions:
+        raise MatchError('expected a single call to remove the path')
+    call, erase = calls[0]
+    if 1 not in _entry_x0_regs(destructor, written)[call]:
+        raise MatchError('path destructor does not pass this to removal')
+
+    # The two copies of the identity test must rejoin at the same unlink
+    # and unlock blocks. Only the second copy has a branch back to the first.
+    removal = Function(module, erase, [])
+    words = removal.words
+    checks = []
+    for pos in range(1, len(words) - 3):
+        load = ldr64(words[pos])
+        if not load or words[pos - 1] != nso_asm.MOVX(load[1], 31):
+            continue
+        owner = (words[pos + 1] >> 16) & 31
+        branch = _relative(words[pos + 2])
+        if (words[pos + 1] == nso_asm.CMPR(load[0], owner) and nso_asm.MOVX(owner, 1) in words[:pos]
+                and branch and words[pos + 2] & 0xff00001f == 0x54000001):
+            checks.append((4 * pos, 4 * (pos + 2) + branch[1], load, owner))
+    if len(checks) != 2 or checks[0][1:] != checks[1][1:]:
+        raise MatchError('expected matching path identity tests')
+    compare, unlock, load, owner = checks[0]
+    second = checks[1][0]
+    # The identity check must read the exact value field returned by the table's find-or-insert.
+    result = [add for word in Function(module, find, []).words if (add := _dec_add_x_imm(word)) and add[0] == 0]
+    if (len(result) != 1 or result[0][2] != load[2] or load[1] in (owner, 31)
+            or words[second // 4 + 3] != nso_asm.B(second + 12, compare + 12)
+            or _swsh_path_lock(removal, compare // 4, erase + unlock)[0] != lock
+            or removal.branch_targets() & {erase + compare + 4, erase + compare + 8}
+            or not compare + 16 < second
+            or not second + 12 < unlock < compare + (1 << 20)):
+        raise MatchError('inconsistent path removal control flow')
+    return erase, (compare, second - 4, unlock, load[1], words[compare // 4], words[compare // 4 + 1])
+
+
+def _locate_sword_shield_path_lifetime(module):
+    """Recognize the intern table by its callers and the path type constructed on a miss."""
+    text, pointers = module.text, got_values(module.image)
+    fn_of, scan = locator_searches(module)
+    matches = []
+    for address in scan([nso_asm.LDRX(0, 0)]):
+        index = address // 4
+        # Return the slot value through the saved indirect-result register.
+        if index + 7 >= len(text) or text[index + 1] & 0xfffffc1f != nso_asm.STRX(0, 0):
+            continue
+        output = (text[index + 1] >> 5) & 31
+        bounds = fn_of(address)
+        branch = _relative(text[index + 2])
+        if not bounds or not 19 <= output <= 28 or not branch or text[index + 2] & 0xff00001f != 0xb4000000:  # cbz x0, miss
+            continue
+        start, end = bounds
+        if address < start + 4 or address + 32 >= end:
+            continue
+        lookup = Function(module, start, [])
+        words = lookup.words
+        hit = (address - start) // 4 + 3
+        find = _bl_target(words[hit - 4], address - 4)
+        if (find not in module.functions or nso_asm.MOVX(output, 8) not in words[:hit - 4]
+                or words[hit + 3] & 0xfc000000 != 0x14000000):
+            continue
+        # The path hash starts at 0xcbf29ce484222645, loaded into one register.
+        if not any(words[pos:pos + 4] == [part | (word & 31) for part in (0xd284c8a0, 0xf2b08440, 0xf2d39c80, 0xf2f97e40)]
+                   for pos, word in enumerate(words[:hit - 4]) if word & ~31 == 0xd284c8a0):
+            continue
+        miss = hit - 1 + branch[1] // 4
+        unlock = _swsh_branch_target(text, address + 24)
+        if unlock is None or not address + 28 <= start + miss * 4 < unlock < end:
+            continue
+        tail = (unlock - start) // 4
+        path = words[tail - 1] & 31
+        if (not 19 <= path <= 28 or path == output or words[tail - 1] != nso_asm.STRX(path, 0)
+                or words[tail - 3] != nso_asm.STRX(path, output)
+                or _bl_target(words[tail - 2], unlock - 8) != find):
+            continue
+        lock = _swsh_path_lookup_flow(lookup, hit, miss, tail, output)
+        # The live hit and the newly constructed object use the same retain slot.
+        # The original miss path releases the old result through that same vptr.
+        calls = []
+        for pos in range(hit, tail - 2):
+            base = _dec_ldr_x_pre(words[pos])
+            slot = ldr64(words[pos + 1])
+            if (base and base[1] == 0 and slot and slot[1] == base[0] and words[pos + 2] == nso_asm.BLR(slot[0])):
+                calls.append((pos, base[2], slot[2]))
+        if len(calls) != 3:
+            raise MatchError('incomplete path reference calls')
+        (_, subobject, retain), (create, new_base, new_slot), (drop, old_base, release) = calls
+        if (calls[0][0] != hit or not 0 < subobject < 256 or subobject % 8 or create <= miss
+                or (new_base, new_slot) != (subobject, retain) or old_base != subobject or retain == release
+                or words[create - 1] != nso_asm.MOVX(0, path) or words[drop - 2] != nso_asm.LDRX(0, output)
+                or words[drop - 1] != 0xb40000a0  # cbz x0, skip the release and result clear
+                or words[drop + 3] != nso_asm.STRX(31, output)
+                or lookup.branch_targets() & {start + hit * 4 + 4, start + hit * 4 + 8}):
+            raise MatchError('inconsistent path retain and release calls')
+        ctors = [_bl_target(words[pos], start + pos * 4) for pos in range(miss + 2, create)
+                 if words[pos - 2] == nso_asm.MOVX(0, path) and words[pos] & 0xfc000000 == 0x94000000]
+        if len(ctors) != 1 or ctors[0] not in module.functions:
+            raise MatchError('missing or ambiguous path constructor')
+        primary, secondary, initialized = _swsh_path_tables(module, pointers, ctors[0], subobject)
+        count, destroy = _swsh_path_counter(module, pointers, primary, secondary, subobject, retain, release)
+        if count != initialized:
+            raise MatchError('path reference count differs from its initializer')
+        erase, removal = _swsh_path_erase(module, destroy, lock, find)
+        found = {'hit': hit * 4, 'miss': miss * 4, 'load': words[hit], 'output': output, 'count': count, 'removal': removal}
+        matches.append((start, found, {'erase': erase}))
+    if len(matches) != 1:
+        raise MatchError(f'expected one Sword/Shield intern table, got {len(matches)}')
+    return matches[0]
+
+
+def _sword_shield_path_lifetime_stub(ctx):
+    # The last owner drops the count before taking the intern table lock.
+    # A hit under that lock still points to allocated memory, but zero means
+    # the destructor has committed to freeing it. Only retain a live entry.
+    found = ctx.found
+    hit = ctx.base + found['hit']
+    compare, absent, unlock, node, load, check = found['removal']
+    erase = ctx.others['erase']
+    compare, absent, unlock = erase + compare, erase + absent, erase + unlock
+    ctx.site(hit, struct.pack('<I', found['load']).hex())
+    ctx.site(compare, struct.pack('<II', load, check).hex())
+    ctx.site(absent, struct.pack('<I', nso_asm.MOVX(node, 31)).hex())
+
+    entry = ctx.here()
+    ctx.emit(nso_asm.ADDI(8, 0, found['count']))           # path reference count
+    ctx.emit(0x885ffd09)                                    # ldaxr w9, [x8]
+    ctx.emit(0x340000a9)                                    # cbz w9, expired
+    ctx.emit(0x11000529)                                    # add w9, w9, #1
+    ctx.emit(0x880afd09)                                    # stlxr w10, w9, [x8]
+    ctx.emit(nso_asm.CBNZW(10, ctx.here(), entry + 4))
+    ctx.emit(nso_asm.B(ctx.here(), hit + 12))              # original unlock branch
+    ctx.emit(0xd5033f5f)                                    # expired: clrex
+    ctx.emit(nso_asm.STRX(31, found['output']))            # clear the borrowed result before the miss path
+    ctx.emit(nso_asm.B(ctx.here(), ctx.base + found['miss']))
+    ctx.put(hit, [nso_asm.B(hit, entry)], 'retain an interned path only while its count is positive')
+
+    # The old destructor checks pointer identity before erasing a replacement.
+    # The replacement may itself have gone away. Both not-found paths must
+    # unlock without dereferencing an end iterator. Reuse the second compare.
+    ctx.put(compare, [0xb4000000 | node | ((unlock - compare) << 3), nso_asm.B(compare + 4, absent + 4)],
+            'skip path removal for an empty chain and keep the identity check')
+    ctx.put(absent, [nso_asm.B(absent, unlock)], 'unlock if the replacement path was already removed')
+
+
+sword_shield_path_lifetime = {
+    'name': 'Pokémon Sword and Shield interned path lifetime',
+    'anchor': 'path constructor, virtual retain/release and table removal under the lookup lock',
+    'locate': _locate_sword_shield_path_lifetime,
+    'others': ('erase',),
+    'stub': _sword_shield_path_lifetime_stub,
+    'reviewed': [{'hit': 0xc8, 'miss': 0xd8, 'load': 0xf8448c08, 'output': 20, 'count': 0x50,
+                  'removal': (0x120, 0x160, 0x26c, 1, 0xf9400c29, 0xeb14013f)}],
+}
+
+sword_shield_path_binding = {
+    'what': sword_shield_path_lifetime['name'], 'now': 'game', 'goal': 'engine', 'purpose': 'race',
+    'blocked': 'only Sword 1.3.2 verified so far; Shield, Sword 1.0.0 and other Game Freak titles remain unchecked',
+    'checked': 'Sword 1.3.2 on Mac, including the path vtables, shared reference count, final release and both removal paths',
+    'why': 'The file loader can acquire a path whose last owner has already started destruction. Treat an expired entry as a miss and preserve any replacement.',
+}
 
 
 # Trinity's refreshRate default is FPS30 (1) when the configuration has no
@@ -753,9 +1796,9 @@ def _bf2_camera_step(ctx):
     setter = ctx.others['Monolith interval setter']
     if setter is None:
         return
-    interval = ctx.address(setter)  # GOT slot for the live interval
-    assert interval % 8 == 0
     f = ctx.found
+    interval = ctx.address(setter + f['interval_adrp'], setter + f['interval_ldr'])  # GOT slot for the live interval
+    assert interval % 8 == 0
     angular_step = ctx.base + f['step_delta']
     ctx.site(angular_step, f['orig'])  # fmul s9, s9, s0
 
@@ -814,7 +1857,13 @@ def _locate_bf2_camera_step(module):
         raise MatchError(f'expected 1 direct caller of BF2 camera orbit, found {len(callers)}')
 
     setter_s = locate_interval_setter(module)
-    return orbit_s, {'step_delta': step_at - orbit_s, 'orig': '2909201e'}, {'Monolith interval setter': setter_s}
+    itv_adrp, itv_ldr = setter_current_got_offsets(module, setter_s)
+    return orbit_s, {
+        'step_delta': step_at - orbit_s,
+        'orig': '2909201e',
+        'interval_adrp': itv_adrp,
+        'interval_ldr': itv_ldr,
+    }, {'Monolith interval setter': setter_s}
 
 
 # The orbit routine has one direct caller in each reviewed build. The camera is BF2 game code,
@@ -826,7 +1875,7 @@ bf2_camera_step = {
     'others': ('Monolith interval setter',),
     'stub': _bf2_camera_step,
     'fps_required': True,
-    'reviewed': [{'step_delta': 0x8b4, 'orig': '2909201e'}],
+    'reviewed': [{'step_delta': 0x8b4, 'orig': '2909201e', 'interval_adrp': 0, 'interval_ldr': 4}],
 }
 bf2_camera_binding = [
     {'what': 'player camera angular step follows the native interval', 'now': 'game', 'goal': 'game',
@@ -834,6 +1883,2110 @@ bf2_camera_binding = [
      'why': 'The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.',
      'checked': 'structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1'},
 ]
+
+
+def _bf2_simulation_step(ctx):
+    """Scale BF2 FieldManager/SceneView timing to the native interval, holding active events and Tiger! Tiger! at 30 Hz."""
+    setter = ctx.others['Monolith interval setter']
+    em_bind = ctx.others['BF2 EventManager binding']
+    sv_set = ctx.others['BF2 SceneView setTimeScale']
+    wait_fn = ctx.others['Monolith frame wait']
+    tora_fn = ctx.others['BF2 Tiger! Tiger! update']
+    scratch = getattr(ctx, 'scratch', 0x9000100)
+    if None in (setter, em_bind, sv_set, wait_fn, tora_fn) or not scratch:
+        return
+
+    f = ctx.found
+    interval_got = ctx.address(setter + f['interval_adrp'], setter + f['interval_ldr'])
+    event_mgr_got = ctx.address(em_bind + f['em_adrp'], em_bind + f['em_ldr'])
+    assert interval_got % 8 == 0 and event_mgr_got % 8 == 0
+
+    pre = ctx.base
+    scale_branch = pre + f['scale_branch_delta']
+    wait_cbz = wait_fn + f['wait_cbz_delta']
+    wait_reg = f['wait_reg']
+
+    ctx.site(pre, '28004039')            # ldrb w8, [x1]
+    ctx.site(scale_branch, '0d010054')   # b.le +0x20
+    ctx.site(sv_set, '080840f9')         # ldr x8, [x0, #0x10]
+    ctx.site(wait_cbz, f['wait_cbz_orig'])
+    ctx.site(tora_fn, f['tora_orig'])
+
+    def cbzx(rt, frm, to):
+        off = to - frm
+        assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+        return 0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+    def cbzw(rt, frm, to):
+        off = to - frm
+        assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+        return 0x34000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+    def tbnz(rt, bit, frm, to):
+        off = to - frm
+        assert -(1 << 15) <= off < (1 << 15) and off % 4 == 0
+        return 0x37000000 | (bit << 19) | (((off >> 2) & 0x3fff) << 5) | rt
+
+    # 1) FieldManager::preUpdate entry: write nominal fps (60.0f / 30.0f) to [x0, #0x14].
+    #    Active EventManager scenes ([EventManager + 0x1c] & 1) stay at 30 Hz.
+    #    Only x8 (overwritten by original ldrb), x9, x10 and flags are clobbered.
+    pre_entry = ctx.here()
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval_got & 0xfff) // 8))
+    ctx.emit(0xb9400129)                              # ldr w9, [x9]
+    ctx.emit(0x7100053f)                              # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 9 * 4) | 1)  # b.ne mode_30
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), event_mgr_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (event_mgr_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(9, 9, 0))                   # x9 = g_eventManager
+    ctx.emit(cbzx(9, ctx.here(), ctx.here() + 3 * 4)) # cbz x9, mode_60
+    ctx.emit(0x3940712a)                              # ldrb w10, [x9, #0x1c]
+    ctx.emit(tbnz(10, 0, ctx.here(), ctx.here() + 3 * 4))  # tbnz w10, #0, mode_30
+    # mode_60:
+    ctx.emit(0x52a84e09)                              # movz w9, #0x4270, lsl #16 (60.0f)
+    ctx.emit(nso_asm.B(ctx.here(), ctx.here() + 2 * 4))  # b apply
+    # mode_30:
+    ctx.emit(0x52a83e09)                              # movz w9, #0x41f0, lsl #16 (30.0f)
+    # apply:
+    ctx.emit(0xb9001409)                              # str w9, [x0, #0x14]
+    ctx.emit(0x39400028)                              # ldrb w8, [x1]
+    ctx.emit(nso_asm.B(ctx.here(), pre + 4))
+    ctx.put(pre, [nso_asm.B(pre, pre_entry)], 'FieldManager::preUpdate: update nominal fps from native interval')
+
+    # 2) FieldManager::preUpdate unchanged-scale path: always refresh raw_dt (+0x78) and
+    #    scaled_dt (+0x7c) from [x0, #0x14] while preserving s0 (current scale) and its 1e-6 deadband.
+    scale_stub = ctx.here()
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 7 * 4) | 0xc)  # b.gt changed
+    ctx.emit(0xbd401402)                              # ldr s2, [x0, #0x14]
+    ctx.emit(0x1e2e1003)                              # fmov s3, #1.0
+    ctx.emit(0x1e221862)                              # fdiv s2, s3, s2
+    ctx.emit(0x1e220803)                              # fmul s3, s0, s2
+    ctx.emit(0x2d0f0c02)                              # stp s2, s3, [x0, #0x78]
+    ctx.emit(nso_asm.B(ctx.here(), scale_branch + 0x20))
+    # changed:
+    ctx.emit(nso_asm.B(ctx.here(), scale_branch + 4))
+    ctx.put(scale_branch, [nso_asm.B(scale_branch, scale_stub)], 'FieldManager::preUpdate: recompute UpdateInfo dt every frame')
+
+    # 3) SceneView::setTimeScale(x0, float s0): halve the caller's time scale at a one-vsync
+    #    interval outside active EventManager scenes, preserving pause (0.0) and slow-motion.
+    #    x8, x9, s1 and flags are caller-saved scratch at function entry.
+    sv_stub = ctx.here()
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval_got & 0xfff) // 8))
+    ctx.emit(0xb9400129)                              # ldr w9, [x9]
+    ctx.emit(0x7100053f)                              # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 9 * 4) | 1)  # b.ne store_sv
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), event_mgr_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (event_mgr_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(9, 9, 0))                   # x9 = g_eventManager
+    ctx.emit(cbzx(9, ctx.here(), ctx.here() + 3 * 4)) # cbz x9, half_sv
+    ctx.emit(0x39407128)                              # ldrb w8, [x9, #0x1c]
+    ctx.emit(tbnz(8, 0, ctx.here(), ctx.here() + 3 * 4))  # tbnz w8, #0, store_sv
+    # half_sv:
+    ctx.emit(0x1e2c1001)                              # fmov s1, #0.5
+    ctx.emit(0x1e210800)                              # fmul s0, s0, s1
+    # store_sv:
+    ctx.emit(0xf9400808)                              # ldr x8, [x0, #0x10]
+    ctx.emit(nso_asm.B(ctx.here(), sv_set + 4))
+    ctx.put(sv_set, [nso_asm.B(sv_set, sv_stub)], 'SceneView::setTimeScale: halve renderer step at a one-vsync interval')
+
+    # 4) ml::DevGraph::wait: hold active EventManager scenes at two vsyncs (30 fps)
+    #    when the interval is 1, matching the 30 Hz evt:: cutscene player without host changes.
+    #    x8, x9 and flags are dead immediately after context->period()'s blr x8.
+    wait_stub = ctx.here()
+    ctx.emit(cbzw(wait_reg, ctx.here(), ctx.here() + 10 * 4))  # cbz wR, wait_two
+    ctx.emit(0x7100041f | (wait_reg << 5))                     # cmp wR, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 7 * 4) | 1)  # b.ne wait_mul
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), event_mgr_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (event_mgr_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(9, 9, 0))                            # x9 = g_eventManager
+    ctx.emit(cbzx(9, ctx.here(), ctx.here() + 3 * 4))          # cbz x9, wait_mul
+    ctx.emit(0x39407128)                                       # ldrb w8, [x9, #0x1c]
+    ctx.emit(tbnz(8, 0, ctx.here(), ctx.here() + 2 * 4))       # tbnz w8, #0, wait_two
+    # wait_mul:
+    ctx.emit(nso_asm.B(ctx.here(), wait_cbz + 4))
+    # wait_two:
+    ctx.emit(nso_asm.B(ctx.here(), wait_cbz + 0x14))
+    ctx.put(wait_cbz, [nso_asm.B(wait_cbz, wait_stub)], 'ml::DevGraph::wait: hold active BF2 events at 30 fps')
+
+    # 5) Tiger! Tiger! minigame: run every second frame at a one-vsync interval (matches Switch 2 3.0.1).
+    tora_stub = ctx.here()
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval_got))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval_got & 0xfff) // 8))
+    ctx.emit(0xb9400129)                              # ldr w9, [x9]
+    ctx.emit(0x7100053f)                              # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 6 * 4) | 1)  # b.ne run_orig
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), scratch))
+    ctx.emit(0x3940012a | ((scratch & 0xfff) << 10))       # ldrb w10, [x9, #scratch_lo]
+    ctx.emit(0x5200014a)                                       # eor w10, w10, #1
+    ctx.emit(0x3900012a | ((scratch & 0xfff) << 10))       # strb w10, [x9, #scratch_lo]
+    ctx.emit(cbzw(10, ctx.here(), ctx.here() + 3 * 4))         # cbz w10, skip_ret
+    # run_orig:
+    ctx.emit(struct.unpack('<I', bytes.fromhex(f['tora_orig']))[0])
+    ctx.emit(nso_asm.B(ctx.here(), tora_fn + 4))
+    # skip_ret:
+    ctx.emit(0xd65f03c0)                                       # ret
+    ctx.put(tora_fn, [nso_asm.B(tora_fn, tora_stub)], 'Tiger! Tiger!: throttle update to 30 Hz at a one-vsync interval')
+
+    ctx.fps_ready = True
+
+
+def _locate_bf2_simulation_step(module):
+    """Locate BF2's FieldManager::preUpdate, SceneView, EventManager, DevGraph::wait and Tiger! Tiger! structurally."""
+    img, text_end = module.image, module.text_end
+    ws = module.text
+    starts = sorted(module.functions)
+    ends = [module.functions[s] for s in starts]
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < ends[i]:
+            return starts[i], ends[i]
+        return None
+
+    relocs = got_values(img)
+
+    # 1) Monolith interval setter and live interval global.
+    setter_s = locate_interval_setter(module)
+    itv_adrp, itv_ldr = setter_current_got_offsets(module, setter_s)
+    itv_page = adrp(ws[(setter_s + itv_adrp) // 4], setter_s + itv_adrp)
+    itv_ld = ldr64(ws[(setter_s + itv_ldr) // 4])
+    if itv_page is None or itv_ld is None or itv_ld[1] != itv_page[0]:
+        raise MatchError('Monolith interval setter has no valid current GOT load')
+    interval_va = relocs.get(itv_page[1] + itv_ld[2])
+    if interval_va is None:
+        raise MatchError('Monolith interval setter GOT slot has no relative relocation')
+
+    # 2) FieldManager::preUpdate: entry + unchanged-scale UpdateInfo update block.
+    pre_hits = []
+    for s, e in zip(starts, ends):
+        if e - s < 0xec:
+            continue
+        i = s // 4
+        if (ws[i] == 0x39400028 and ws[i + 1] == 0x34000548 and ws[i + 2] == 0xbd401400
+                and ws[i + 3] == 0x1e2e1001 and ws[i + 4] == 0x1e201820
+                and ws[i + 0xac // 4] == 0xbd408c01 and ws[i + 0xb0 // 4] == 0xbd408000
+                and ws[i + 0xb4 // 4] == 0x1e203822
+                and adrp(ws[i + 0xb8 // 4], s + 0xb8) is not None
+                and (ws[i + 0xbc // 4] & 0xffc003ff) == 0xbd400103
+                and ws[i + 0xc0 // 4] == 0x1e20c042 and ws[i + 0xc4 // 4] == 0x1e232040
+                and ws[i + 0xc8 // 4] == 0x5400010d and ws[i + 0xcc // 4] == 0xbd401400
+                and ws[i + 0xd0 // 4] == 0x1e2e1002 and ws[i + 0xd4 // 4] == 0x1e201840
+                and ws[i + 0xd8 // 4] == 0x1e200822 and ws[i + 0xdc // 4] == 0xbd007800
+                and ws[i + 0xe0 // 4] == 0x4ea11c20 and ws[i + 0xe4 // 4] == 0x2d0f8402
+                and ws[i + 0xe8 // 4] == 0xaa1f03e8):
+            pre_hits.append(s)
+    if len(pre_hits) != 1:
+        raise MatchError(f'expected 1 BF2 FieldManager::preUpdate, found {len(pre_hits)}')
+    pre_s = pre_hits[0]
+
+    # Locate SceneView::setTimeScale (12-byte virtual setter writing [SceneView + 0x1c84])
+    # and confirm its +0x1c84 * +0x1c88 -> +0x1c8c consumer.
+    sv_set_pat = struct.pack('<3I', 0xf9400808, 0xbd1c8500, 0xd65f03c0)
+    sv_set_hits = []
+    pos = img.find(sv_set_pat, 0, text_end)
+    while pos >= 0:
+        if pos in module.functions and module.functions[pos] - pos == 12:
+            sv_set_hits.append(pos)
+        pos = img.find(sv_set_pat, pos + 4, text_end)
+    if len(sv_set_hits) != 1:
+        raise MatchError(f'expected 1 BF2 SceneView::setTimeScale, found {len(sv_set_hits)}')
+    sv_set_s = sv_set_hits[0]
+
+    sv_mul = struct.pack('<3I', 0xbd5c8660, 0xbd5c8a61, 0x1e210800)  # ldr s0,[x19,#0x1c84]; ldr s1,[x19,#0x1c88]; fmul s0,s0,s1
+    if img.find(sv_mul, 0, text_end) < 0:
+        raise MatchError('BF2 SceneView +0x1c84/+0x1c88 step multiplier not found')
+
+    # 3) EventManager singleton via the "setupSceneEnd" script binding + +0x1c flag check.
+    se_str = img.find(b'setupSceneEnd\x00', text_end)
+    if se_str < 0 or img.find(b'setupSceneEnd\x00', se_str + 1) >= 0:
+        raise MatchError('expected 1 BF2 setupSceneEnd script name')
+    em_bind_hits = []
+    for slot, tgt in relocs.items():
+        if tgt != se_str:
+            continue
+        bfn = relocs.get(slot + 8)
+        if bfn is not None and bfn in module.functions:
+            em_bind_hits.append(bfn)
+    if len(em_bind_hits) != 1:
+        raise MatchError(f'expected 1 BF2 setupSceneEnd binding, found {len(em_bind_hits)}')
+    em_bind_s = em_bind_hits[0]
+    em_bind_e = module.functions[em_bind_s]
+
+    em_loads = []
+    pages = {}
+    for at in range(em_bind_s, em_bind_e, 4):
+        w = ws[at // 4]
+        p = adrp(w, at)
+        if p:
+            pages[p[0]] = (at, p[1])
+            continue
+        ld = ldr64(w)
+        if ld:
+            if ld[1] in pages:
+                adrp_at, page = pages[ld[1]]
+                if (page + ld[2]) in relocs:
+                    em_loads.append((adrp_at - em_bind_s, at - em_bind_s, ld[0]))
+            pages.pop(ld[0], None)
+    if len(em_loads) != 1:
+        raise MatchError(f'expected 1 EventManager GOT load in setupSceneEnd binding, found {len(em_loads)}')
+    em_adrp, em_ldr, _ = em_loads[0]
+
+    # Verify the binding calls an EventManager method checking [x19, #0x1c] bit 1.
+    em_verified = False
+    for at in range(em_bind_s + em_ldr + 4, em_bind_e, 4):
+        w = ws[at // 4]
+        if (w & 0xfc000000) == 0x94000000:
+            callee = at + (_signed(w & 0x3ffffff, 26) << 2)
+            if callee in module.functions:
+                ce = module.functions[callee]
+                cws = ws[callee // 4:ce // 4]
+                if any(cws[k] == 0xb9401e68 and k + 1 < len(cws) and (cws[k + 1] & 0xfff8001f) == 0x37080008
+                       for k in range(len(cws))):
+                    em_verified = True
+                    break
+    if not em_verified:
+        raise MatchError('setupSceneEnd target does not test EventManager +0x1c flags')
+
+    # 4) ml::DevGraph::wait: verify interval GOT reference and tail cbz wR, +0x14 -> fadd s0, s0, s0.
+    wait_hits = []
+    for s, e in zip(starts, ends):
+        if e - s < 0x80:
+            continue
+        s_i, e_i = s // 4, e // 4
+        for k in range(s_i + 1, e_i - 7):
+            if (ws[k - 1] == 0xd63f0100
+                    and (ws[k] & 0xffffffe0) == 0x340000a0
+                    and (ws[k + 1] & 0xfffffc1f) == 0xbd400001
+                    and ws[k + 2] == 0x5e21d821
+                    and ws[k + 3] == 0x1e210800
+                    and ws[k + 4] == 0x14000002
+                    and ws[k + 5] == 0x1e202800
+                    and (ws[k + 6] & 0xffe0fc1f) == 0x1e200800
+                    and (ws[k + 7] & 0xffe0fc1f) == 0x1e202000):
+                # Confirm this wait reads the same live interval global through GOT.
+                wpages, refs_itv = {}, False
+                for at in range(s, e, 4):
+                    ww = ws[at // 4]
+                    wp = adrp(ww, at)
+                    if wp:
+                        wpages[wp[0]] = wp[1]
+                        continue
+                    wld = ldr64(ww)
+                    if wld and wld[1] in wpages and relocs.get(wpages[wld[1]] + wld[2]) == interval_va:
+                        refs_itv = True
+                        break
+                if refs_itv:
+                    cbz_w = ws[k]
+                    wait_hits.append((s, k * 4 - s, cbz_w & 31, struct.pack('<I', cbz_w).hex()))
+                    break
+    if len(wait_hits) != 1:
+        raise MatchError(f'expected 1 Monolith frame wait, found {len(wait_hits)}')
+    wait_s, wait_cbz_delta, wait_reg, wait_cbz_orig = wait_hits[0]
+
+    # 5) Tiger! Tiger! update (minigame/tora.bin): unique entry with stp x28, xR, [sp, #-imm]!.
+    if img.find(b'minigame/tora.bin\x00', text_end) < 0:
+        raise MatchError('BF2 minigame/tora.bin string not found')
+    tora_pat = struct.pack('<2I', 0xb9464d08, 0x7100291f)  # ldr w8,[x8,#0x64c]; cmp w8,#0xa
+    tora_hits = []
+    pos = img.find(tora_pat, 0, text_end)
+    while pos >= 0:
+        if pos % 4 == 0 and (fn := fn_of(pos)):
+            ts, _ = fn
+            w0 = ws[ts // 4]
+            if (w0 & 0xffc003ff) == 0xa98003fc and any(ws[k] == 0xf9407a60 for k in range(ts // 4, pos // 4)):
+                tora_hits.append((ts, struct.pack('<I', w0).hex()))
+        pos = img.find(tora_pat, pos + 1, text_end)
+    if len(tora_hits) != 1:
+        raise MatchError(f'expected 1 BF2 Tiger! Tiger! update, found {len(tora_hits)}')
+    tora_s, tora_orig = tora_hits[0]
+
+    found = {
+        'interval_adrp': itv_adrp,
+        'interval_ldr': itv_ldr,
+        'scale_branch_delta': 0xc8,
+        'em_adrp': em_adrp,
+        'em_ldr': em_ldr,
+        'wait_cbz_delta': wait_cbz_delta,
+        'wait_reg': wait_reg,
+        'wait_cbz_orig': wait_cbz_orig,
+        'tora_orig': tora_orig,
+    }
+    others = {
+        'Monolith interval setter': setter_s,
+        'BF2 EventManager binding': em_bind_s,
+        'BF2 SceneView setTimeScale': sv_set_s,
+        'Monolith frame wait': wait_s,
+        'BF2 Tiger! Tiger! update': tora_s,
+    }
+    return pre_s, found, others
+
+
+bf2_simulation_step = {
+    'name': 'BF2 simulation, SceneView, cutscene and minigame timing follows the native interval',
+    'anchor': 'BF2 FieldManager::preUpdate + SceneView::setTimeScale + EventManager + Monolith frame wait + Tiger! Tiger!',
+    'locate': _locate_bf2_simulation_step,
+    'others': ('Monolith interval setter', 'BF2 EventManager binding', 'BF2 SceneView setTimeScale', 'Monolith frame wait', 'BF2 Tiger! Tiger! update'),
+    'stub': _bf2_simulation_step,
+    'scratch': 16,
+    'fps_required': True,
+    'reviewed': [
+        {'interval_adrp': 0x0, 'interval_ldr': 0x4, 'scale_branch_delta': 0xc8,
+         'em_adrp': 0xc, 'em_ldr': 0x10, 'wait_cbz_delta': 0x178, 'wait_reg': 22,
+         'wait_cbz_orig': 'b6000034', 'tora_orig': 'fc5fbca9'},
+        {'interval_adrp': 0x0, 'interval_ldr': 0x4, 'scale_branch_delta': 0xc8,
+         'em_adrp': 0xc, 'em_ldr': 0x10, 'wait_cbz_delta': 0x178, 'wait_reg': 22,
+         'wait_cbz_orig': 'b6000034', 'tora_orig': 'fc67bba9'},
+    ],
+}
+bf2_simulation_binding = [
+    {'what': 'BF2 simulation, SceneView, cutscene and minigame timing follows the native interval', 'now': 'game', 'goal': 'game',
+     'purpose': 'frame rate',
+     'why': 'BF2 hardcodes FieldManager nominal fps to 30.0f and SceneView step multiplier to 1.0f, while its evt:: cutscene player advances by integer 30 Hz frames and Tiger! Tiger! runs once per update. Scale FieldManager and SceneView at a one-vsync interval, hold active EventManager scenes at two vsyncs (30 fps), and throttle Tiger! Tiger! to every second frame.',
+     'checked': 'structural locator verified against Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1; cross-checked against Switch 2 Edition 3.0.1'},
+]
+
+
+_smo_opening_patch_name = 'serialize InitSystem before opening scene initialization'
+_smo_dmb_ish = 0xd5033bbf
+_smo_ret_words = (0xd65f03c0, 0xd65f0fff)  # ret / retab
+
+
+def _smo_cbz_w(rt, frm, to):
+    off = to - frm
+    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+    return 0x34000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+
+def _smo_cbz_x(rt, frm, to):
+    off = to - frm
+    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+    return 0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+
+def _smo_ldrb(rt, rn, imm):
+    assert 0 <= imm < 4096
+    return 0x39400000 | (imm << 10) | (rn << 5) | rt
+
+
+def _smo_unique_cstring(img, start, needle):
+    pos = img.find(needle, start)
+    if pos < 0:
+        return None
+    if img.find(needle, pos + 1) >= 0:
+        return None
+    return pos
+
+
+def _smo_branch_target(at, w):
+    if (w & 0x7c000000) == 0x14000000:
+        return ('bl' if (w >> 31) else 'b'), at + _signed(w & 0x3ffffff, 26) * 4
+    return None, None
+
+
+def _smo_find_string_refs(module, str_addr):
+    """Return [(fn_start, fn_end, add_pc, out_reg)] for `adrp`+`add` (up to 3 interleaved insns) referencing `str_addr`."""
+    words = module.text
+    fn_of, _ = locator_searches(module)
+    want_page = str_addr & ~0xfff
+    want_off = str_addr & 0xfff
+    n = len(words)
+    hits = []
+    for i in range(n - 1):
+        p = adrp(words[i], i * 4)
+        if p is None or p[1] != want_page:
+            continue
+        rd = p[0]
+        bounds = fn_of(i * 4)
+        if bounds is None:
+            continue
+        max_j = min(n, bounds[1] // 4, i + 5)
+        for j in range(i + 1, max_j):
+            w2 = words[j]
+            if (w2 & 0xffc003e0) == (0x91000000 | (rd << 5)) and ((w2 >> 10) & 0xfff) == want_off:
+                hits.append((bounds[0], bounds[1], j * 4, w2 & 31))
+                break
+            if _relative(w2) or (w2 & 0xfe000000) == 0xd6000000:
+                break
+            if adrp(w2, j * 4) is not None and (w2 & 31) == rd:
+                break
+    return hits
+
+
+def _smo_writes_zero(words, idx, rt):
+    if rt == 31:
+        return True
+    if idx > 0:
+        prev = words[idx - 1]
+        if prev in (0x52800000 | rt, 0xd2800000 | rt, 0x2a1f03e0 | rt, 0xaa1f03e0 | rt):
+            return True
+    return False
+
+
+def _smo_extract_init_system_done_off(module, tgt):
+    """If `tgt` is HakoniwaSequence::initSystem guarded by a done byte, return its offset, else None."""
+    if tgt not in module.functions:
+        return None
+    end = module.functions[tgt]
+    if end - tgt < 12:
+        return None
+    words = module.text
+    done_off = None
+    body_start = None
+    this_reg = 0
+    # Form A (shrink-wrapped, e.g. 1.4.1): `ldrb wR, [x0, #done_off]; cbz wR, tgt+12; ret`.
+    w0, w1, w2 = words[tgt // 4:tgt // 4 + 3]
+    if (w0 & 0xffc003e0) == 0x39400000 and (w0 & 31) not in (0, 31) and w2 == 0xd65f03c0:
+        r = w0 & 31
+        cand = (w0 >> 10) & 0xfff
+        if (w1 & 0xff00001f) == (0x34000000 | r) and (tgt + 4 + _signed((w1 >> 5) & 0x7ffff, 19) * 4) == tgt + 12:
+            done_off = cand
+            body_start = tgt + 12
+    # Form B (non-shrink-wrapped prologue, e.g. 1.0.0): `mov xThis, x0; ldrb wR, [xThis, #done_off]; cbnz wR, epilogue`.
+    if done_off is None:
+        scan_hi = min(end - 4, tgt + 0x30)
+        for a in range(tgt, scan_hi, 4):
+            w = words[a // 4]
+            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
+                this_reg = w & 31
+                continue
+            if (w & 0xffc003e0) == (0x39400000 | (this_reg << 5)) and (w & 31) not in (this_reg, 31):
+                r = w & 31
+                cand = (w >> 10) & 0xfff
+                wn = words[a // 4 + 1]
+                if (wn & 0xff00001f) == (0x35000000 | r):
+                    ep = (a + 4) + _signed((wn >> 5) & 0x7ffff, 19) * 4
+                    if a + 4 < ep < end and any(
+                        words[k] in _smo_ret_words for k in range(ep // 4, min(end // 4, ep // 4 + 6))
+                    ):
+                        done_off = cand
+                        body_start = a + 8
+                        break
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                break
+    if done_off is None or body_start is None:
+        return None
+    # In shrink-wrapped bodies (or if `ldrb` preceded `mov xThis, x0`), `this` is saved in the body prologue.
+    if this_reg == 0:
+        for a in range(body_start, min(end, body_start + 0x80), 4):
+            w = words[a // 4]
+            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
+                this_reg = w & 31
+                break
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                break
+    store_end = end
+    if this_reg == 0:
+        for a in range(body_start, end, 4):
+            w = words[a // 4]
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                store_end = a
+                break
+    done_stores = [
+        (k, words[k] & 31)
+        for k in range(body_start // 4, store_end // 4)
+        if (words[k] & 0xffc003e0) == (0x39000000 | (this_reg << 5))
+        and ((words[k] >> 10) & 0xfff) == done_off
+    ]
+    if not done_stores or any(_smo_writes_zero(words, k, rt) for k, rt in done_stores):
+        return None
+    return done_off
+
+
+def _smo_locate_init_system_done_off(module):
+    """Locate HakoniwaSequence::initSystem via StartOpeningDemo + InitSystem and read its done-byte offset."""
+    img, text_end = module.image, module.text_end
+    words = module.text
+
+    demo_str = _smo_unique_cstring(img, text_end, b'StartOpeningDemo\0')
+    init_str = _smo_unique_cstring(img, text_end, b'InitSystem\0')
+    if demo_str is None or init_str is None:
+        raise MatchError('StartOpeningDemo or InitSystem string not unique')
+
+    demo_refs = _smo_find_string_refs(module, demo_str)
+    demo_ctors = sorted({fs for fs, _, _, _ in demo_refs})
+    if len(demo_ctors) != 1:
+        raise MatchError(f'expected 1 HakoniwaStateDemoOpening constructor, found {len(demo_ctors)}')
+    demo_ctor = demo_ctors[0]
+
+    init_refs = _smo_find_string_refs(module, init_str)
+    seq_inits = []
+    for fs, fe, pc, _ in init_refs:
+        calls_demo = any(
+            _smo_branch_target(a, words[a // 4]) == ('bl', demo_ctor)
+            for a in range(fs, fe, 4)
+        )
+        if calls_demo:
+            seq_inits.append((fs, fe, pc))
+    if len(seq_inits) != 1:
+        raise MatchError(f'expected 1 HakoniwaSequence::init creating InitSystem + DemoOpening, found {len(seq_inits)}')
+    fs, fe, init_pc = seq_inits[0]
+
+    gots = got_values(img)
+    win_lo = max(fs, init_pc - 0x40)
+    win_hi = min(fe, init_pc + 0x50)
+    adrp_pages = {}
+    functor_hits = []
+    for a in range(win_lo, win_hi, 4):
+        w = words[a // 4]
+        p = adrp(w, a)
+        if p is not None:
+            adrp_pages[p[0]] = p[1]
+            continue
+        ld = ldr64(w)
+        if ld is not None and ld[1] in adrp_pages:
+            slot = adrp_pages[ld[1]] + ld[2]
+            tgt = gots.get(slot)
+            if tgt is not None:
+                done_off = _smo_extract_init_system_done_off(module, tgt)
+                if done_off is not None:
+                    functor_hits.append((tgt, done_off))
+    if len(functor_hits) != 1:
+        raise MatchError(f'expected 1 InitSystem functor with done-byte guard, found {len(functor_hits)}')
+    return functor_hits[0]
+
+
+def _smo_verify_async_functor_thread(module, start_fn):
+    """Verify AsyncFunctorThread::start and its companion isDone, returning (is_done_fn, thr_done_off)."""
+    if start_fn not in module.functions:
+        return None
+    start_end = module.functions[start_fn]
+    if not (0x20 <= start_end - start_fn <= 0x60):
+        return None
+    words = module.text
+    saw_blr = False
+    thr_done_off = None
+    for a in range(start_fn, start_end, 4):
+        w = words[a // 4]
+        if (w & 0xfffffc1f) == 0xd63f0000:
+            saw_blr = True
+        elif saw_blr and (w & 0xffc0001f) == 0x3900001f:  # strb wzr, [xRn, #imm]
+            thr_done_off = (w >> 10) & 0xfff
+            break
+    if thr_done_off is None:
+        return None
+
+    # Companion `isDone`: `ldrb w0, [x0, #thr_done_off]; ret`, immediately after `start` or 16-byte aligned.
+    want_w0 = 0x39400000 | (thr_done_off << 10)
+    cands = [start_end]
+    aligned = (start_end + 15) & ~15
+    if aligned != start_end:
+        cands.append(aligned)
+    for cand in cands:
+        if cand in module.functions and module.functions[cand] - cand == 8:
+            if words[cand // 4] == want_w0 and words[cand // 4 + 1] == 0xd65f03c0:
+                return cand, thr_done_off
+    return None
+
+
+def _locate_smo_opening_init_order(module):
+    """Locate HakoniwaStateDemoOpening::exeStart where createSceneAsync and InitSystem->start overlap."""
+    img, text_end = module.image, module.text_end
+    words = module.text
+
+    init_fn, done_off = _smo_locate_init_system_done_off(module)
+
+    seq_str = _smo_unique_cstring(img, text_end, b'Sequence=ProductSequence\0')
+    if seq_str is None:
+        raise MatchError('Sequence=ProductSequence string not unique')
+
+    matches = []
+    for fs, fe, str_pc, str_reg in _smo_find_string_refs(module, seq_str):
+        if str_reg != 5:  # x5 = "Sequence=ProductSequence" argument to createSceneAsync
+            continue
+        create_call = None
+        for a in range(str_pc + 4, min(fe, str_pc + 56), 4):
+            kind, _ = _smo_branch_target(a, words[a // 4])
+            if kind == 'bl':
+                create_call = a
+                break
+            if kind == 'b':
+                break
+        if create_call is None or create_call + 12 > fe:
+            continue
+
+        # Immediately after createSceneAsync: `ldr x0, [xThis, #init_thr_off]; bl start_fn`.
+        w_ldr, w_bl = words[create_call // 4 + 1], words[create_call // 4 + 2]
+        if (w_ldr & 0xffc0001f) != 0xf9400000:
+            continue
+        this_reg = (w_ldr >> 5) & 31
+        if not (19 <= this_reg <= 28):
+            continue
+        init_thr_off = ((w_ldr >> 10) & 0xfff) * 8
+        kind, start_fn = _smo_branch_target(create_call + 8, w_bl)
+        if kind != 'bl':
+            continue
+        verified_thr = _smo_verify_async_functor_thread(module, start_fn)
+        if verified_thr is None:
+            continue
+        is_done_fn, thr_done_off = verified_thr
+
+        # Verify `mov xThis, x0; bl isFirstStep; tbz w0, #0, check_60f` near function entry.
+        tbz_addr = check_60f = None
+        saw_this_mov = False
+        for a in range(fs, min(str_pc, fs + 0x30), 4):
+            w = words[a // 4]
+            if w == (0xaa0003e0 | this_reg):  # mov xThis, x0
+                saw_this_mov = True
+            elif saw_this_mov and (w & 0xfff8001f) == 0x36000000:  # tbz w0, #0, target
+                prev_kind, _ = _smo_branch_target(a - 4, words[a // 4 - 1])
+                if prev_kind == 'bl':
+                    tgt = a + _signed((w >> 5) & 0x3fff, 14) * 4
+                    if create_call + 12 < tgt < fe:
+                        tbz_addr, check_60f = a, tgt
+                        break
+        if tbz_addr is None or check_60f is None:
+            continue
+
+        # Extract mSequence and mFirstScene offsets from `ldp xRt1, x1, [xThis, #seq_off]` before str_pc
+        # and confirm `str x*, [xThis, #scene_off]` stores a non-null newly constructed scene.
+        seq_off = scene_off = ldp_pc = None
+        for a in range(str_pc - 4, tbz_addr, -4):
+            w = words[a // 4]
+            if (w & 0xffc07fe0) == (0xa9400400 | (this_reg << 5)) and (w & 31) != 31:
+                imm = _signed((w >> 15) & 0x7f, 7) * 8
+                if 0 <= imm < 0x200:
+                    seq_off, scene_off, ldp_pc = imm, imm + 8, a
+                    break
+        if seq_off is None:
+            continue
+        scene_stores = []
+        for a in range(tbz_addr + 4, create_call, 4):
+            w = words[a // 4]
+            if (w & 0xffc003e0) == (0xf9000000 | (this_reg << 5)) and ((w >> 10) & 0xfff) * 8 == scene_off:
+                scene_stores.append((a, w & 31))
+            elif (w & 0xffc003e0) == (0xa9000000 | (this_reg << 5)):
+                imm = _signed((w >> 15) & 0x7f, 7) * 8
+                if imm == scene_off:
+                    scene_stores.append((a, w & 31))
+                elif imm + 8 == scene_off:
+                    scene_stores.append((a, (w >> 10) & 31))
+        if not any(a < ldp_pc for a, _ in scene_stores) or any(
+            _smo_writes_zero(words, a // 4, rt) for a, rt in scene_stores
+        ):
+            continue
+
+        # Verify `mov w1, #0x3c; [mov x0, xThis;] bl isGreaterEqualStep; tbz w0, #0, epilogue` at check_60f.
+        epilogue = None
+        mov_x0_this = 0xaa0003e0 | (this_reg << 16)
+        for a in range(check_60f, min(fe - 8, check_60f + 0x28), 4):
+            if words[a // 4] not in (0x52800781, 0x321e0fe1):  # movz / orr w1, #0x3c
+                continue
+            bl_at = a + 8 if (a + 12 < fe and words[a // 4 + 1] == mov_x0_this) else a + 4
+            if bl_at + 8 > fe:
+                continue
+            w1, w2 = words[bl_at // 4], words[bl_at // 4 + 1]
+            if _smo_branch_target(bl_at, w1)[0] == 'bl' and (w2 & 0xfff8001f) == 0x36000000:
+                ep = (bl_at + 4) + _signed((w2 >> 5) & 0x3fff, 14) * 4
+                if bl_at + 4 < ep < fe and any(
+                    words[k] in _smo_ret_words for k in range(ep // 4, min(fe // 4, ep // 4 + 8))
+                ):
+                    epilogue = ep
+                    break
+        if epilogue is None:
+            continue
+
+        found = {
+            'tbz_delta': tbz_addr - fs,
+            'tbz_orig': struct.pack('<I', words[tbz_addr // 4]).hex(),
+            'start_call_delta': (create_call + 8) - fs,
+            'start_call_orig': struct.pack('<I', w_bl).hex(),
+            'check_60f_delta': check_60f - fs,
+            'epilogue_delta': epilogue - fs,
+            'this_reg': this_reg,
+            'seq_off': seq_off,
+            'scene_off': scene_off,
+            'init_thr_off': init_thr_off,
+            'done_off': done_off,
+            'thr_done_off': thr_done_off,
+        }
+        matches.append((fs, found, {
+            'InitSystem functor': init_fn,
+            'AsyncFunctorThread::start': start_fn,
+            'AsyncFunctorThread::isDone': is_done_fn,
+        }))
+
+    if len(matches) != 1:
+        raise MatchError(f'expected 1 HakoniwaStateDemoOpening::exeStart site, found {len(matches)}')
+    return matches[0]
+
+
+def _smo_opening_init_order_stub(ctx):
+    """Run InitSystem to completion before creating FirstSequenceScene and starting InitializeThread."""
+    start_fn = ctx.others.get('AsyncFunctorThread::start')
+    is_done_fn = ctx.others.get('AsyncFunctorThread::isDone')
+    if start_fn is None or is_done_fn is None:
+        return
+
+    f = ctx.found
+    base = ctx.base
+    tbz_site = base + f['tbz_delta']
+    body = tbz_site + 4
+    start_call_site = base + f['start_call_delta']
+    check_60f = base + f['check_60f_delta']
+    epilogue = base + f['epilogue_delta']
+    this_reg = f['this_reg']
+
+    ctx.site(tbz_site, f['tbz_orig'])
+    ctx.site(start_call_site, f['start_call_orig'])
+
+    # Stub layout (17 words, 0x44 bytes):
+    #   +0x00: cbz  w0, +0x20 (check_scene)
+    #   +0x04: ldr  x8, [xThis, #seq_off]
+    #   +0x08: ldrb w8, [x8, #done_off]
+    #   +0x0c: cbz  w8, +0x14 (start_init)
+    #   +0x10: b    body
+    #   +0x14: ldr  x0, [xThis, #init_thr_off]
+    #   +0x18: bl   AsyncFunctorThread::start
+    #   +0x1c: b    epilogue
+    #   +0x20: ldr  x8, [xThis, #scene_off]
+    #   +0x24: cbz  x8, +0x2c (check_done)
+    #   +0x28: b    check_60f
+    #   +0x2c: ldr  x0, [xThis, #init_thr_off]
+    #   +0x30: bl   AsyncFunctorThread::isDone
+    #   +0x34: cbnz w0, +0x3c (go_body)
+    #   +0x38: b    epilogue
+    #   +0x3c: dmb  ish
+    #   +0x40: b    body
+    stub = ctx.here()
+    ctx.emit(_smo_cbz_w(0, stub + 0x00, stub + 0x20))
+    ctx.emit(nso_asm.LDRX(8, this_reg, f['seq_off'] // 8))
+    ctx.emit(_smo_ldrb(8, 8, f['done_off']))
+    ctx.emit(_smo_cbz_w(8, stub + 0x0c, stub + 0x14))
+    ctx.emit(nso_asm.B(stub + 0x10, body))
+    ctx.emit(nso_asm.LDRX(0, this_reg, f['init_thr_off'] // 8))
+    ctx.emit(nso_asm.BL(stub + 0x18, start_fn))
+    ctx.emit(nso_asm.B(stub + 0x1c, epilogue))
+    ctx.emit(nso_asm.LDRX(8, this_reg, f['scene_off'] // 8))
+    ctx.emit(_smo_cbz_x(8, stub + 0x24, stub + 0x2c))
+    ctx.emit(nso_asm.B(stub + 0x28, check_60f))
+    ctx.emit(nso_asm.LDRX(0, this_reg, f['init_thr_off'] // 8))
+    ctx.emit(nso_asm.BL(stub + 0x30, is_done_fn))
+    ctx.emit(nso_asm.CBNZW(0, stub + 0x34, stub + 0x3c))
+    ctx.emit(nso_asm.B(stub + 0x38, epilogue))
+    ctx.emit(_smo_dmb_ish)
+    ctx.emit(nso_asm.B(stub + 0x40, body))
+
+    ctx.put(tbz_site, [nso_asm.B(tbz_site, stub)], 'start InitSystem first and defer FirstSequenceScene until InitSystem completes')
+    ctx.put(start_call_site, [nso_asm.NOP], 'InitSystem already started and completed before createSceneAsync')
+
+
+smo_opening_init_order = {
+    'name': _smo_opening_patch_name,
+    'anchor': 'HakoniwaStateDemoOpening::exeStart (StartOpeningDemo + InitSystem + Sequence=ProductSequence)',
+    'locate': _locate_smo_opening_init_order,
+    'others': ['InitSystem functor', 'AsyncFunctorThread::start', 'AsyncFunctorThread::isDone'],
+    'reviewed': [
+        {   # Switch 2 1.4.1 (dfc5bb2d13bddab1)
+            'tbz_delta': 0x1c, 'tbz_orig': 'a0040036',
+            'start_call_delta': 0x90, 'start_call_orig': 'f51d1494',
+            'check_60f_delta': 0xb0, 'epilogue_delta': 0xd8,
+            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
+            'init_thr_off': 0x68, 'done_off': 0x1f8, 'thr_done_off': 0x18,
+        },
+        {   # Switch 1 1.4.1 (b424be150a8e7d78)
+            'tbz_delta': 0x18, 'tbz_orig': 'a0040036',
+            'start_call_delta': 0x8c, 'start_call_orig': '29cf0b94',
+            'check_60f_delta': 0xac, 'epilogue_delta': 0xd4,
+            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
+            'init_thr_off': 0x68, 'done_off': 0x1f8, 'thr_done_off': 0x18,
+        },
+        {   # Switch 1 1.0.0 (3ca12dfaaf9c82da)
+            'tbz_delta': 0x18, 'tbz_orig': 'a0040036',
+            'start_call_delta': 0x8c, 'start_call_orig': '01651494',
+            'check_60f_delta': 0xac, 'epilogue_delta': 0xd4,
+            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
+            'init_thr_off': 0x68, 'done_off': 0x1e8, 'thr_done_off': 0x18,
+        },
+    ],
+    'stub': _smo_opening_init_order_stub,
+}
+
+smo_opening_init_order_binding = [{
+    'what': _smo_opening_patch_name,
+    'now': 'game',
+    'goal': 'game',
+    'purpose': 'race',
+    'checked': 'Switch 2 1.4.1 (dfc5bb2d…), Switch 1 1.4.1 (b424be15…), and Switch 1 1.0.0 (3ca12dfa…) mains: disassembled HakoniwaStateDemoOpening::exeStart, HakoniwaSequence::initSystem, AsyncFunctorThread::start/isDone, and unlocked StationedResourceHeap; structural locator verified offline with zero false positives across 40 unrelated mains and live Mac fresh-save boots on Switch 2 1.4.1',
+    'why': 'on a fresh save, HakoniwaStateDemoOpening starts InitializeThread and InitSystem together (both priority 47, core 0); on the host they run in parallel and race unlocked StationedResourceHeap and al::ResourceSystem tables. Deferring createSceneAsync until InitSystem completes matches HakoniwaStateBootLoadData without a host per-core lock',
+}]
+
+
+# Ultrahand / Recall screen-pick use-after-free (issues #2155, #4232):
+# Model(Analyze/Opa) writes each pickable actor's 8-byte GameModelController->0x20 pointer (holding Actor*) — or for LOD PreActors, &PreActorModelWrapper->0x40 (holding PreActor*|1) —
+# into the transient "ptr" target, ScreenPicker::draw writes it to a circular-ring CPU-visible slot via a graphics-stage SSBO draw, ScreenPicker::update (running before draw in each
+# frame) reads it back during render on frame F+2 into [Player+0x6b0] (leaving the slot non-zero), and BaseProcExecutor dereferences *[Player+0x6b0] on frame F+3 after
+# BaseProcMgr::updateDeleteList has already run tryFinalize and enqueued the actor to BaseProcCreateAndDeleteThread (freeing both the 8-byte slot and the Actor on the same frame).
+# Seven bugs compound: ModelComponent::tryFinalize, ModelUnit::isRenderFinished and GameModelController's bit-8 instanced-model check only wait 1 frame (last_drawn_frame < current_frame);
+# ScreenPicker::read never zeroes [slot+0x10] after reading; ScreenPicker::registerCallback initializes cb->skip_frames = 2 instead of 3 and reuses unzeroed circular-ring slots
+# (ScreenPicker #0 has 8 slots = 4 callback pairs), so calc(F0) decrements 2->1, draw(F0) writes only slot[1-p], calc(F1) decrements 1->0, and update(F1) reads the never-written
+# slot[p] holding a freed pointer left behind by an earlier cancelled callback; GameModelController::tryFinalize only guards Camera/Compendium ([SceneRenderer+0xb70]), not
+# ScreenPicker #0's active callbacks or readback_buf[]; and PreActorModelHandle::freeWrapper frees PreActorModelWrapper (0x50 bytes, +0x40) on map-cell teardown without scrubbing
+# ScreenPicker #0.
+# Root-cause fix across all seven sites (located structurally):
+# 1-3. Require 3 extra frames (last_drawn_frame + 3 < current_frame when != 0, matching gsys's own 3-frame GPU drain) in ModelComponent::tryFinalize, ModelUnit::isRenderFinished,
+#      and InstancedModel::isRenderFinished (GameModelController bit-8 path) so an actor and its 8-byte slot live through frame F+3 until frame F+3's ScreenPicker::update overwrites [Player+0x6b0].
+# 4.   Consume-once ScreenPicker::read: zero [slot+0x10] right after reading it so skipped Analyze passes or late GPU writes never replay a stale, already-freed pointer.
+# 5.   ScreenPicker::registerCallback: initialize cb->skip_frames to 3 instead of 2 so both ping-pong slots are drawn and GPU-completed 2 frames earlier before update() reads either.
+# 6-7. Shared ScreenPicker #0 scrub helper called from GameModelController::tryFinalize (with this->0x20) and PreActorModelHandle::freeWrapper (with wrapper+0x40): zero *P and, under
+#      ScreenPicker #0's mutex, clear any active ScreenPickCallback whose getPtr() equals P and zero any readback_buf[0..slot_count-1] entry whose [slot+0x10] equals P.
+_pick_others = (
+    'model unit render finished',
+    'instanced model render finished',
+    'screen picker read',
+    'screen picker register callback',
+    'game model controller try finalize',
+    'pre actor model free wrapper',
+)
+
+
+def _reg_num(name):
+    if name in ('fp', 'x29', 'w29'): return 29
+    if name in ('lr', 'x30', 'w30'): return 30
+    if len(name) >= 2 and name[0] in ('x', 'w') and name[1:].isdigit():
+        n = int(name[1:])
+        if 0 <= n <= 30: return n
+    return None
+
+
+def _fn_written_regs(module, start, end):
+    """Return (words, written_sets) for [start:end], treating bl/blr as clobbering x0..x18 and x30."""
+    code = bytes(module.image[start:end])
+    words = list(struct.unpack('<' + 'I' * (len(code) // 4), code))
+    insns = list(module.md.disasm(code, start))
+    if len(insns) * 4 != len(code):
+        raise MatchError(f'undecodable instruction in function at {start:#x}')
+    written = []
+    for ins in insns:
+        out = set()
+        if ins.mnemonic in ('bl', 'blr'):
+            out.update(range(19))
+            out.add(30)
+        _, ws = ins.regs_access()
+        for r in ws:
+            n = _reg_num(ins.reg_name(r))
+            if n is not None: out.add(n)
+        written.append(out)
+    return words, written
+
+
+def _dec_ldr_x_imm(w):
+    if w & 0xffc00000 == 0xf9400000: return w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 8
+    return None
+
+
+def _dec_ldr_w_imm(w):
+    if w & 0xffc00000 == 0xb9400000: return w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 4
+    return None
+
+
+def _dec_ldrsw_imm(w):
+    if w & 0xffc00000 == 0xb9800000: return w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 4
+    return None
+
+
+def _dec_ldr_x_pre(w):
+    if w & 0xffe00c00 == 0xf8400c00: return w & 31, (w >> 5) & 31, _signed((w >> 12) & 0x1ff, 9)
+    return None
+
+
+def _dec_ldr_w_pre(w):
+    if w & 0xffe00c00 == 0xb8400c00: return w & 31, (w >> 5) & 31, _signed((w >> 12) & 0x1ff, 9)
+    return None
+
+
+def _dec_add_x_imm(w):
+    if w & 0xff800000 == 0x91000000:
+        imm = (w >> 10) & 0xfff
+        if w & (1 << 22): imm <<= 12
+        return w & 31, (w >> 5) & 31, imm
+    return None
+
+
+def _dec_mov_x(w):
+    if w & 0xffe0ffe0 == 0xaa0003e0 and (w & 31) != 31: return w & 31, (w >> 16) & 31
+    return None
+
+
+def _dec_mov_w(w):
+    if w & 0xffe0ffe0 == 0x2a0003e0: return w & 31, (w >> 16) & 31
+    return None
+
+
+def _dec_movz_w(w):
+    if w & 0xffe00000 == 0x52800000: return w & 31, (w >> 5) & 0xffff
+    return None
+
+
+def _dec_smaddl(w):
+    if w & 0xffe08000 == 0x9b200000: return w & 31, (w >> 5) & 31, (w >> 16) & 31, (w >> 10) & 31
+    return None
+
+
+def _dec_umaddl(w):
+    if w & 0xffe08000 == 0x9ba00000: return w & 31, (w >> 5) & 31, (w >> 16) & 31, (w >> 10) & 31
+    return None
+
+
+def _is_branch_or_call(w):
+    return (w & 0x7c000000 == 0x14000000           # b / bl
+            or w & 0xff000010 == 0x54000000        # b.cond
+            or w & 0x7e000000 == 0x34000000        # cbz / cbnz
+            or w & 0x7e000000 == 0x36000000        # tbz / tbnz
+            or w & 0xfffffc1f == 0xd63f0000        # blr
+            or w & 0xfffffc1f == 0xd61f0000        # br
+            or w & 0xfffffc1f == 0xd65f0000)       # ret
+
+
+def _entry_x0_regs(words, written):
+    """Return per-instruction sets of GP registers guaranteed to hold entry x0 before each instruction executes."""
+    n = len(words)
+    if n == 0: return []
+    in_sets: list[frozenset[int] | None] = [None] * n
+    in_sets[0] = frozenset((0,))
+    work = [0]
+    has_ind_br = False
+
+    def run():
+        nonlocal has_ind_br
+        while work:
+            k = work.pop()
+            cur = in_sets[k]
+            assert cur is not None
+            w = words[k]
+            mv = _dec_mov_x(w)
+            if mv is not None and mv[0] != 31 and mv[1] in cur:
+                out = cur | {mv[0]}
+            else:
+                out = cur - written[k]
+            if w & 0xfc000000 == 0x14000000:                         # b target
+                tgt = k + _signed(w & 0x3ffffff, 26)
+                succs = (tgt,) if 0 <= tgt < n else ()
+            elif w & 0xfffffc1f == 0xd61f0000:                       # br xN (jump table or tail call)
+                has_ind_br = True
+                succs = ()
+            elif w & 0xfffffc1f == 0xd65f0000 or w & 0xffe0001f == 0xd4200000:   # ret / brk
+                succs = ()
+            elif w & 0xff000010 == 0x54000000 or w & 0x7e000000 == 0x34000000:   # b.cond / cbz / cbnz
+                tgt = k + _signed((w >> 5) & 0x7ffff, 19)
+                succs = tuple(s for s in (k + 1, tgt) if 0 <= s < n)
+            elif w & 0x7e000000 == 0x36000000:                       # tbz / tbnz
+                tgt = k + _signed((w >> 5) & 0x3fff, 14)
+                succs = tuple(s for s in (k + 1, tgt) if 0 <= s < n)
+            else:
+                succs = (k + 1,) if k + 1 < n else ()
+            for s in succs:
+                prev = in_sets[s]
+                nxt = out if prev is None else (prev & out)
+                if nxt != prev:
+                    in_sets[s] = nxt
+                    work.append(s)
+
+    run()
+    if has_ind_br:
+        # Any otherwise-unreachable block could be a jump-table target; propagate empty entry state from it.
+        for k in range(n):
+            if in_sets[k] is None:
+                in_sets[k] = frozenset()
+                work.append(k)
+        run()
+    return [s if s is not None else frozenset() for s in in_sets]
+
+
+def _verify_screen_picker_read(module, spr_start, spr_end, cb_abs_i, s_reg, c_reg):
+    """Verify ScreenPicker::read's connected view/readback_buf/stride/align/member-table chain feeding [xS, #0x10]."""
+    words, written = _fn_written_regs(module, spr_start, spr_end)
+    n = len(words)
+    cb_rel = cb_abs_i - spr_start // 4
+
+    def preserved(lo, hi, reg):
+        return all(reg not in written[k] for k in range(lo, hi))
+
+    def last_write(before_i, reg, stop_branch=False):
+        for k in range(before_i - 1, -1, -1):
+            if reg in written[k]: return k
+            if stop_branch and _is_branch_or_call(words[k]): return None
+        return None
+
+    def match_vcall(blr_i, obj_reg):
+        w = words[blr_i]
+        if w & 0xfffffc1f != 0xd63f0000: return None
+        v_reg = (w >> 5) & 31
+        # Verify mov x0, xObj (or xObj already x0) preserved into blr.
+        has_this = False
+        if obj_reg == 0 and preserved(max(0, blr_i - 8), blr_i, 0):
+            has_this = True
+        else:
+            for k in range(blr_i - 1, max(-1, blr_i - 9), -1):
+                mv = _dec_mov_x(words[k])
+                if mv == (0, obj_reg) and preserved(k + 1, blr_i, 0) and preserved(k + 1, blr_i, obj_reg):
+                    has_this = True
+                    break
+                if _is_branch_or_call(words[k]): break
+        if not has_this: return None
+        # Verify ldr xVt, [xObj, #0]; ldr xV, [xVt, #vt_off]; blr xV.
+        vslot_i = last_write(blr_i, v_reg, stop_branch=True)
+        if vslot_i is None or blr_i - vslot_i > 4: return None
+        dec_slot = _dec_ldr_x_imm(words[vslot_i])
+        if dec_slot is None or dec_slot[0] != v_reg: return None
+        _, vt_reg, vt_off = dec_slot
+        if vt_reg == 31 or not (0 < vt_off < 0x1000 and vt_off % 8 == 0): return None
+        vt_i = last_write(vslot_i, vt_reg, stop_branch=True)
+        if vt_i is None or vslot_i - vt_i > 4: return None
+        dec_vt = _dec_ldr_x_imm(words[vt_i])
+        if dec_vt != (vt_reg, obj_reg, 0): return None
+        return vt_off
+
+    def find_align_def(use_i, reg, obj_reg):
+        cur_i, cur_reg = use_i, reg
+        for _ in range(2):
+            def_i = last_write(cur_i, cur_reg, stop_branch=False)
+            if def_i is None: return None
+            if words[def_i] & 0xfffffc1f == 0xd63f0000 and cur_reg == 0:
+                vt_off = match_vcall(def_i, obj_reg)
+                if vt_off is not None and preserved(def_i + 1, cur_i, 0):
+                    return def_i, vt_off
+                return None
+            mv = _dec_mov_w(words[def_i])
+            if mv is not None and mv[0] == cur_reg and mv[1] != 31 and preserved(def_i + 1, cur_i, cur_reg):
+                cur_i, cur_reg = def_i, mv[1]
+                continue
+            return None
+        return None
+
+    # 1. Unique `ldrb wF, [xC, #8]; tbnz wF, #1, cb_rel` branching to the pointer-callback dispatch.
+    tbnz_hits = []
+    for k in range(1, n):
+        wk = words[k]
+        if wk & 0xfff80000 != 0x37080000: continue                         # tbnz wF, #1, target
+        if k + _signed((wk >> 5) & 0x3fff, 14) != cb_rel: continue
+        f_reg = wk & 31
+        if words[k - 1] == (0x39402000 | (c_reg << 5) | f_reg):            # ldrb wF, [xC, #8]
+            tbnz_hits.append(k)
+    if len(tbnz_hits) != 1:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: expected 1 flag branch to pointer callback, got {len(tbnz_hits)}')
+    tbnz_i, = tbnz_hits
+
+    # 2. Connected member-table chain immediately before `ldrb wF, [xC, #8]` feeding xS (`spr_s`):
+    #    ldr xT1, [xUb, #tbl_off] -> ldr xT2, [xT1] -> ldr wT3, [xT2, #field0_off] -> add xS, xT3, xRb
+    add_i = last_write(tbnz_i - 1, s_reg, stop_branch=True)
+    if add_i is None or tbnz_i - 1 - add_i > 4 or words[add_i] & 0xffe0fc00 != 0x8b000000 or (words[add_i] & 31) != s_reg:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing add xS, xField0, xRb feeding pointer callback')
+    a_rn, a_rm = (words[add_i] >> 5) & 31, (words[add_i] >> 16) & 31
+    if a_rn == 31 or a_rm == 31 or a_rn == a_rm:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid slot-address add operands')
+
+    f0_match = None
+    for cand_t3, cand_rb in ((a_rn, a_rm), (a_rm, a_rn)):
+        fi = last_write(add_i, cand_t3, stop_branch=True)
+        if fi is None or add_i - fi > 6: continue
+        dec_f0 = _dec_ldr_w_imm(words[fi])
+        if dec_f0 is None or dec_f0[0] != cand_t3: continue
+        if not preserved(fi, add_i, cand_rb): continue
+        if f0_match is not None:
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: ambiguous field0 offset load')
+        f0_match = (fi, cand_t3, cand_rb, dec_f0[1], dec_f0[2])
+    if f0_match is None:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing field0 offset load before slot add')
+    f0_i, _, rb_reg, t2_reg, field0_off = f0_match
+    if t2_reg == 31 or not (0 <= field0_off < 0x1000 and field0_off % 4 == 0):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid field0 offset {field0_off:#x}')
+
+    deref_i = last_write(f0_i, t2_reg, stop_branch=True)
+    if deref_i is None or f0_i - deref_i > 6:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing member-table entry load')
+    dec_deref = _dec_ldr_x_imm(words[deref_i])
+    if dec_deref is None or dec_deref[0] != t2_reg or dec_deref[2] != 0 or dec_deref[1] == 31:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: unexpected member-table entry load')
+    t1_reg = dec_deref[1]
+
+    tbl_i = last_write(deref_i, t1_reg, stop_branch=True)
+    if tbl_i is None or deref_i - tbl_i > 6 or tbl_i >= cb_rel:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing member-table pointer load')
+    dec_tbl = _dec_ldr_x_imm(words[tbl_i])
+    if dec_tbl is None or dec_tbl[0] != t1_reg or dec_tbl[1] == 31:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: unexpected member-table pointer load')
+    _, ub_reg, tbl_off = dec_tbl
+    if not (0 < tbl_off < 0x1000 and tbl_off % 8 == 0):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid member-table offset {tbl_off:#x}')
+
+    # 3. Connected stride-alignment and readback_buf indexing chain feeding xRb (`umaddl`):
+    #    aligned_stride = (stride + align - 1) & -align; xRb = readback_buf + slot_idx * aligned_stride
+    um_i = last_write(add_i, rb_reg, stop_branch=False)
+    if um_i is None or not preserved(um_i + 1, add_i, rb_reg):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing umaddl feeding readback slot')
+    # If an optional hook detour branches out between um_i and tbl_i and jumps back before add_i, ensure it preserves rb_reg and ub_reg.
+    for bi in range(um_i + 1, tbl_i + 1):
+        wb = words[bi]
+        if wb & 0xff000010 == 0x54000000:
+            tgt = bi + _signed((wb >> 5) & 0x7ffff, 19)
+            if 0 <= tgt < n:
+                for dk in range(tgt, min(n, tgt + 16)):
+                    if rb_reg in written[dk] or ub_reg in written[dk]:
+                        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: detour clobbers readback or ub register')
+                    if words[dk] & 0xfc000000 == 0x14000000: break
+    dec_um = _dec_umaddl(words[um_i])
+    if dec_um is None or dec_um[0] != rb_reg or dec_um[3] == 31:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: readback slot is not computed by umaddl')
+    _, um_rn, um_rm, rb_base_reg = dec_um
+
+    and_match = None
+    for cand_al in (um_rn, um_rm):
+        ai = last_write(um_i, cand_al, stop_branch=True)
+        if ai is None or um_i - ai > 6 or words[ai] & 0xffe0fc00 != 0x0a000000 or (words[ai] & 31) != cand_al:
+            continue
+        if and_match is not None:
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: ambiguous aligned-stride and')
+        and_match = (ai, (words[ai] >> 5) & 31, (words[ai] >> 16) & 31)
+    if and_match is None:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing aligned-stride mask (and)')
+    and_i, and_rn, and_rm = and_match
+
+    align_pair = None
+    for cand_neg, cand_sub in ((and_rn, and_rm), (and_rm, and_rn)):
+        ni = last_write(and_i, cand_neg, stop_branch=True)
+        if ni is None or and_i - ni > 6: continue
+        if words[ni] & 0xffe0ffe0 != 0x4b0003e0 or (words[ni] & 31) != cand_neg: continue  # neg wNeg, wAlign2
+        align2_reg = (words[ni] >> 16) & 31
+        si = last_write(and_i, cand_sub, stop_branch=False)
+        if si is None or and_i - si > 14 or not preserved(si + 1, and_i, cand_sub): continue
+        if words[si] & 0xffc00000 != 0x51000000 or (words[si] & 31) != cand_sub: continue  # sub wSub, wSum, #1
+        if ((words[si] >> 10) & 0xfff) != 1: continue
+        sum_reg = (words[si] >> 5) & 31
+        if align_pair is not None:
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: ambiguous stride alignment operands')
+        align_pair = (ni, align2_reg, si, sum_reg)
+    if align_pair is None:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing (stride + align - 1) & -align sequence')
+    neg_i, align2_reg, sub_i, sum_reg = align_pair
+
+    sum_i = last_write(sub_i, sum_reg, stop_branch=True)
+    if sum_i is None or sub_i - sum_i > 6 or words[sum_i] & 0xffe0fc00 != 0x0b000000 or (words[sum_i] & 31) != sum_reg:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: missing stride + align add')
+    sum_rn, sum_rm = (words[sum_i] >> 5) & 31, (words[sum_i] >> 16) & 31
+
+    align2 = find_align_def(neg_i, align2_reg, ub_reg)
+    if align2 is None:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: align for neg does not come from ub vtable call')
+    _, align_vt_off = align2
+
+    stride_reg = None
+    for cand_al, cand_st in ((sum_rn, sum_rm), (sum_rm, sum_rn)):
+        a1 = find_align_def(sum_i, cand_al, ub_reg)
+        if a1 is not None and a1[1] == align_vt_off:
+            if stride_reg is not None:
+                raise MatchError(f'ScreenPicker::read at {spr_start:#x}: ambiguous stride/align add operands')
+            stride_reg = cand_st
+    if stride_reg is None:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: align for add does not match ub vtable+{align_vt_off:#x}')
+
+    # 4. Trace xUb, xView, readback_buf, and stride back to ScreenPicker* (`x0`) and view_stride.
+    def trace_smaddl(view_reg, before_i):
+        si = last_write(before_i, view_reg, stop_branch=False)
+        if si is None or not preserved(si + 1, before_i, view_reg): return None
+        dec = _dec_smaddl(words[si])
+        if dec is None or dec[0] != view_reg: return None
+        _, sm_rn, sm_rm, views_reg = dec
+        vs = None
+        for cand_vs in (sm_rn, sm_rm):
+            mi = last_write(si, cand_vs, stop_branch=True)
+            if mi is None or si - mi > 8: continue
+            mz = _dec_movz_w(words[mi])
+            if mz is not None and mz[0] == cand_vs and 0 < mz[1] < 0x1000:
+                if vs is not None: return None
+                vs = mz[1]
+        if vs is None: return None
+        return si, vs, views_reg
+
+    # Trace xUb -> xView + ub_off.
+    ub_i = last_write(tbl_i, ub_reg, stop_branch=False)
+    if ub_i is None or not preserved(ub_i + 1, tbl_i, ub_reg):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: cannot trace ub base register')
+    dec_ub_pre = _dec_ldr_x_pre(words[ub_i])
+    dec_ub_add = _dec_add_x_imm(words[ub_i])
+    if dec_ub_pre is not None and dec_ub_pre[1] == ub_reg:
+        ub_off = dec_ub_pre[2]
+        mv_i = last_write(ub_i, ub_reg, stop_branch=True)
+        mv = _dec_mov_x(words[mv_i]) if mv_i is not None else None
+        if mv is None or mv[0] != ub_reg or mv[1] == 31:
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: ub pre-index not initialized from view')
+        view_reg, view_use_i = mv[1], mv_i
+    elif dec_ub_add is not None and dec_ub_add[0] == ub_reg and dec_ub_add[1] != 31:
+        view_reg, ub_off, view_use_i = dec_ub_add[1], dec_ub_add[2], ub_i
+    else:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: unexpected ub base setup')
+    if not (0 < ub_off < 0x1000 and ub_off % 8 == 0):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid ub offset {ub_off:#x}')
+
+    entry_sm = trace_smaddl(view_reg, view_use_i)
+    if entry_sm is None:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: view pointer not computed by smaddl')
+    view_sm_i, view_stride, views_reg = entry_sm
+
+    # Verify views_reg and view_count come from x0 (ScreenPicker*) at entry.
+    sp_at = _entry_x0_regs(words, written)
+    views_i = last_write(view_sm_i, views_reg, stop_branch=True)
+    dec_views = _dec_ldr_x_imm(words[views_i]) if views_i is not None else None
+    if views_i is None or dec_views is None or dec_views[0] != views_reg or dec_views[1] not in sp_at[views_i]:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: views array not loaded from ScreenPicker*')
+    views_off = dec_views[2]
+    if not (0 < views_off < 0x1000 and views_off % 8 == 0):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid views offset {views_off:#x}')
+
+    cnt_offs = set()
+    for k in range(view_sm_i):
+        dec_cnt = _dec_ldr_w_imm(words[k])
+        if dec_cnt is not None and dec_cnt[1] in sp_at[k] and 0 < dec_cnt[2] < 0x1000 and dec_cnt[2] != views_off:
+            cnt_offs.add(dec_cnt[2])
+    if len(cnt_offs) != 1:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: expected 1 view_count load from ScreenPicker*, got {len(cnt_offs)}')
+    view_cnt_off, = cnt_offs
+
+    # Trace readback_buf load from view.
+    rbbuf_i = last_write(um_i, rb_base_reg, stop_branch=False)
+    dec_rb = _dec_ldr_x_imm(words[rbbuf_i]) if rbbuf_i is not None and preserved(rbbuf_i + 1, um_i, rb_base_reg) else None
+    if dec_rb is None or dec_rb[0] != rb_base_reg:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: readback_buf not loaded by ldr x')
+    _, rb_view_reg, rbbuf_off = dec_rb
+    if not (0 < rbbuf_off < 0x1000 and rbbuf_off % 8 == 0):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid readback_buf offset {rbbuf_off:#x}')
+    view2_sm_i = None
+    if rb_view_reg == view_reg and preserved(view_sm_i + 1, rbbuf_i, view_reg):
+        pass
+    else:
+        sm2 = trace_smaddl(rb_view_reg, rbbuf_i)
+        if sm2 is None or sm2[1] != view_stride:
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: readback_buf base is not a view pointer')
+        view2_sm_i = sm2[0]
+
+    # Trace stride load from view (either via pre-indexed/add stride_ptr or direct [view, #stride_off]).
+    st_ld_i = last_write(sum_i, stride_reg, stop_branch=False)
+    dec_st = _dec_ldr_w_imm(words[st_ld_i]) if st_ld_i is not None and preserved(st_ld_i + 1, sum_i, stride_reg) else None
+    if st_ld_i is None or dec_st is None or dec_st[0] != stride_reg:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: stride not loaded by ldr w')
+    _, st_base_reg, st_imm = dec_st
+    if st_imm == 0:
+        st_def_i = last_write(st_ld_i, st_base_reg, stop_branch=False)
+        if st_def_i is None or not preserved(st_def_i + 1, st_ld_i, st_base_reg):
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: cannot trace stride base register')
+        dec_sp_pre = _dec_ldr_w_pre(words[st_def_i])
+        dec_sp_add = _dec_add_x_imm(words[st_def_i])
+        if dec_sp_pre is not None and dec_sp_pre[1] == st_base_reg:
+            stride_off = dec_sp_pre[2]
+            mv_i = last_write(st_def_i, st_base_reg, stop_branch=True)
+            mv = _dec_mov_x(words[mv_i]) if mv_i is not None else None
+            if mv is None or mv[0] != st_base_reg or mv[1] != view_reg or not preserved(view_sm_i + 1, mv_i, view_reg):
+                raise MatchError(f'ScreenPicker::read at {spr_start:#x}: stride pre-index not initialized from view')
+        elif dec_sp_add is not None and dec_sp_add[0] == st_base_reg and dec_sp_add[1] == view_reg and preserved(view_sm_i + 1, st_def_i, view_reg):
+            stride_off = dec_sp_add[2]
+        else:
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: unexpected stride base setup')
+    else:
+        same_v1 = st_base_reg == view_reg and preserved(view_sm_i + 1, st_ld_i, view_reg)
+        same_v2 = view2_sm_i is not None and st_base_reg == rb_view_reg and st_ld_i > view2_sm_i and preserved(view2_sm_i + 1, st_ld_i, rb_view_reg)
+        if not (same_v1 or same_v2):
+            raise MatchError(f'ScreenPicker::read at {spr_start:#x}: stride base is not a view pointer')
+        stride_off = st_imm
+    if not (0 < stride_off < 0x1000 and stride_off % 4 == 0):
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: invalid stride offset {stride_off:#x}')
+
+    member_tbl_off = ub_off + tbl_off
+    if member_tbl_off >= 0x1000 or len({ub_off, member_tbl_off, rbbuf_off, stride_off}) != 4:
+        raise MatchError(f'ScreenPicker::read at {spr_start:#x}: conflicting view offsets ({ub_off:#x}, {member_tbl_off:#x}, {rbbuf_off:#x}, {stride_off:#x})')
+
+    return view_stride, view_cnt_off, views_off, rbbuf_off, ub_off, stride_off, align_vt_off, tbl_off, field0_off, 0x10
+
+
+def _verify_screen_picker_update(module, spu_start, spu_end):
+    """Verify ScreenPicker::update's connected mutex, view-array, and intrusive-list layout."""
+    words, written = _fn_written_regs(module, spu_start, spu_end)
+    sp_at = _entry_x0_regs(words, written)
+    n = len(words)
+
+    def preserved(lo, hi, reg):
+        return all(reg not in written[k] for k in range(lo, hi))
+
+    def last_write(before_i, reg, stop_branch=False):
+        for k in range(before_i - 1, -1, -1):
+            if reg in written[k]: return k
+            if stop_branch and _is_branch_or_call(words[k]): return None
+        return None
+
+    # 1. Mutex add xM, xSp, #mutex_off feeding bl lock_fn and tail-call b unlock_fn.
+    lock_fn = unlock_fn = mutex_off = mutex_reg = lock_i = None
+    for k, w in enumerate(words):
+        if lock_fn is None and w & 0xfc000000 == 0x94000000:
+            # Find add xM, xSp, #mutex_off before bl lock_fn feeding x0.
+            arg0_i = last_write(k, 0, stop_branch=True)
+            cand_m = None
+            if arg0_i is not None:
+                mv = _dec_mov_x(words[arg0_i])
+                add0 = _dec_add_x_imm(words[arg0_i])
+                if mv is not None and mv[0] == 0 and mv[1] != 31:
+                    m_def = last_write(arg0_i, mv[1], stop_branch=True)
+                    addm = _dec_add_x_imm(words[m_def]) if m_def is not None else None
+                    if m_def is not None and addm is not None and addm[0] == mv[1] and addm[1] in sp_at[m_def] and 0 < addm[2] < 0x1000:
+                        cand_m = (mv[1], addm[2], m_def)
+                elif add0 is not None and add0[0] == 0 and add0[1] in sp_at[arg0_i] and 0 < add0[2] < 0x1000:
+                    cand_m = (0, add0[2], arg0_i)
+            if cand_m is not None:
+                mutex_reg, mutex_off, _ = cand_m
+                lock_fn = spu_start + k * 4 + _signed(w & 0x3ffffff, 26) * 4
+                lock_i = k
+        elif lock_fn is not None and lock_i is not None and unlock_fn is None and w & 0xfc000000 == 0x14000000:
+            tgt = spu_start + k * 4 + _signed(w & 0x3ffffff, 26) * 4
+            if not spu_start <= tgt < spu_end:
+                # Verify tail call passes mutex_reg (or add x0, xSp, #mutex_off) in x0.
+                u0_i = last_write(k, 0, stop_branch=True)
+                ok_unlock = False
+                if u0_i is not None:
+                    mv = _dec_mov_x(words[u0_i])
+                    addu = _dec_add_x_imm(words[u0_i])
+                    if mv == (0, mutex_reg) and mutex_reg != 0 and preserved(lock_i + 1, u0_i, mutex_reg):
+                        ok_unlock = True
+                    elif addu is not None and addu[0] == 0 and addu[1] in sp_at[u0_i] and addu[2] == mutex_off:
+                        ok_unlock = True
+                if ok_unlock:
+                    unlock_fn = tgt
+    if not (lock_fn and unlock_fn and mutex_off and lock_i is not None):
+        raise MatchError(f'ScreenPicker::update at {spu_start:#x}: missing mutex lock/unlock chain')
+
+    # 2. Connected view lookup on ScreenPicker* -> smaddl xView -> intrusive list (list_off, head_off, noff_off, node->next).
+    sm_hits = []
+    for k in range(lock_i + 1, n):
+        dec = _dec_smaddl(words[k])
+        if dec is None: continue
+        v_reg, sm_rn, sm_rm, views_reg = dec
+        views_i = last_write(k, views_reg, stop_branch=True)
+        dec_views = _dec_ldr_x_imm(words[views_i]) if views_i is not None else None
+        if views_i is None or dec_views is None or dec_views[0] != views_reg or dec_views[1] not in sp_at[views_i]: continue
+        views_off = dec_views[2]
+        if not (0 < views_off < 0x1000 and views_off % 8 == 0): continue
+        vs = None
+        for cand_vs in (sm_rn, sm_rm):
+            mi = last_write(k, cand_vs, stop_branch=True)
+            if mi is None or k - mi > 8: continue
+            mz = _dec_movz_w(words[mi])
+            if mz is not None and mz[0] == cand_vs and 0 < mz[1] < 0x1000:
+                if vs is not None: vs = None; break
+                vs = mz[1]
+        if vs is None: continue
+        # Find view_count load from ScreenPicker* before smaddl.
+        cnt_offs = set()
+        for j in range(lock_i + 1, k):
+            dc = _dec_ldr_w_imm(words[j])
+            if dc is not None and dc[1] in sp_at[j] and 0 < dc[2] < 0x1000 and dc[2] != views_off:
+                cnt_offs.add(dc[2])
+        if len(cnt_offs) != 1: continue
+        view_cnt_off, = cnt_offs
+        # Verify head = [xView, #head_off], sentinel = xView + list_off (either order), cmp xHead, xSent, and noff = [xView, #noff_off].
+        heads, sents, noff_match = [], [], None
+        for j in range(k + 1, min(n, k + 28)):
+            if v_reg in written[j]: break
+            dh = _dec_ldr_x_imm(words[j])
+            if dh is not None and dh[1] == v_reg and 0 < dh[2] < 0x1000 and dh[2] % 8 == 0:
+                heads.append((j, dh[0], dh[2]))
+            ds = _dec_add_x_imm(words[j])
+            if ds is not None and ds[1] == v_reg and 0 < ds[2] < 0x1000 and ds[2] % 8 == 0:
+                sents.append((j, ds[0], ds[2]))
+            dn = _dec_ldrsw_imm(words[j])
+            if dn is not None and dn[1] == v_reg and 0 < dn[2] < 0x1000 and dn[2] % 4 == 0:
+                if noff_match is None: noff_match = (j, dn[0], dn[2])
+        if noff_match is None: continue
+        n_i, noff_reg, noff_off = noff_match
+        list_pairs = []
+        for h_i, head_reg, head_off in heads:
+            for s_i, sent_reg, list_off in sents:
+                if list_off + 8 != head_off or noff_off <= head_off: continue
+                cmp_lo = max(h_i, s_i) + 1
+                if any(words[j] & 0xffe0fc1f == 0xeb00001f and {(words[j] >> 5) & 31, (words[j] >> 16) & 31} == {head_reg, sent_reg}
+                       for j in range(cmp_lo, min(n, cmp_lo + 4))):
+                    list_pairs.append((head_reg, head_off, list_off))
+        if len(list_pairs) != 1: continue
+        head_reg, head_off, list_off = list_pairs[0]
+        # Verify sub xCb, xHead, xNoff and node->next load at +8.
+        sub_i = None
+        for j in range(n_i + 1, min(n, n_i + 10)):
+            wj = words[j]
+            if wj & 0xffe0fc00 == 0xcb000000 and ((wj >> 5) & 31) == head_reg and ((wj >> 16) & 31) == noff_reg:
+                sub_i = (j, wj & 31)
+                break
+        if sub_i is None: continue
+        cb_sub_i, cb_reg = sub_i
+        node_regs = {head_reg}
+        has_next = False
+        for j in range(cb_sub_i + 1, min(n, cb_sub_i + 10)):
+            wj = words[j]
+            if wj & 0xffe0fc00 == 0x8b000000 and {(wj >> 5) & 31, (wj >> 16) & 31} == {cb_reg, noff_reg}:
+                node_regs.add(wj & 31)
+            dl = _dec_ldr_x_imm(wj)
+            if dl is not None and dl[1] in node_regs and dl[2] == 8:
+                has_next = True
+                break
+        if not has_next: continue
+        sm_hits.append((vs, view_cnt_off, views_off, list_off, head_off, noff_off))
+    if len(sm_hits) != 1:
+        raise MatchError(f'ScreenPicker::update at {spu_start:#x}: expected 1 intrusive-list view chain, got {len(sm_hits)}')
+    view_stride, view_cnt_off, views_off, list_off, head_off, noff_off = sm_hits[0]
+    return lock_fn, unlock_fn, mutex_off, view_stride, view_cnt_off, views_off, list_off, head_off, noff_off
+
+
+def _adrp_global_target(img, text, idx, end_i):
+    """Decode `adrp xF, page` at idx followed within 3 insns by `add xF, xF, #imm` or GOT `ldr xF, [xF, #imm]`, returning (f_reg, global_addr, next_i) or None."""
+    w0 = text[idx]
+    if w0 & 0x9f000000 != 0x90000000: return None
+    f = w0 & 31
+    if f == 31: return None
+    imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3)
+    page = ((idx * 4) & ~0xfff) + (_signed(imm, 21) << 12)
+    for j in range(idx + 1, min(end_i, idx + 4)):
+        w1 = text[j]
+        if w1 & 0xff8003ff == (0x91000000 | (f << 5) | f):   # add xF, xF, #imm
+            off = (w1 >> 10) & 0xfff
+            if w1 & (1 << 22): off <<= 12
+            return f, page + off, j + 1
+        if w1 & 0xffc003ff == (0xf9400000 | (f << 5) | f):   # ldr xF, [xF, #imm] (GOT slot)
+            got = page + (((w1 >> 10) & 0xfff) << 3)
+            if 0 <= got <= len(img) - 8:
+                return f, struct.unpack_from('<Q', img, got)[0], j + 1
+    return None
+
+
+def _locate_screen_pick_finalization(module):
+    """Locate all seven screen-pick finalization sites structurally across ModelComponent, ModelUnit, InstancedModel, ScreenPicker, GameModelController and PreActorModelHandle."""
+    img, te, text = module.image, module.text_end, module.text
+    fn_of, scan_words = locator_searches(module)
+
+    mc_hits, mu_hits = [], []
+    # The 6-instruction max(model->last_drawn_frame) loop, as (first word, word it leaves to): closed by b.ne -24, or on 1.5.0 by b.eq out; b -28.
+    loops = [(at // 4 - 6, at // 4 + 1) for at in scan_words((0x54ffff41,))]
+    for at in scan_words((0x17fffff9,)):
+        j = at // 4 - 1
+        if j >= 0 and text[j] & 0xff00001f == 0x54000000: loops.append((j - 6, j + _signed((text[j] >> 5) & 0x7ffff, 19)))
+    for i, k in loops:
+        if i < 0: continue
+        w0, w1, w2, w3, w4, w5 = text[i], text[i + 1], text[i + 2], text[i + 3], text[i + 4], text[i + 5]
+        if w0 & 0xfffffc00 != 0xf8408400: continue                        # ldr xA, [xB], #8
+        a = w0 & 31
+        if a == 31: continue
+        if w1 != (0xf9400000 | (a << 5) | a): continue                    # ldr xA, [xA]
+        if w2 != (0xb9401800 | (a << 5) | a): continue                    # ldr wA, [xA, #0x18] (last_drawn_frame)
+        if w3 & 0xfffffc1f != (0x6b00001f | (a << 16)): continue          # cmp wM, wA
+        m = (w3 >> 5) & 31
+        if m in (31, a) or w4 != (0x1a808000 | (a << 16) | (m << 5) | m): continue   # csel wM, wM, wA, hi
+        if w5 & 0xfffffc00 != 0xf1002000 or ((w5 >> 5) & 31) != (w5 & 31): continue  # subs xC, xC, #8
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        fn_start, fn_end = bounds
+        # Advance to the frame-counter load where the loop leaves to (following one optional internal `b`).
+        if not fn_start <= k * 4 < fn_end: continue
+        if text[k] & 0xfc000000 == 0x14000000:
+            tgt = k * 4 + _signed(text[k] & 0x3ffffff, 26) * 4
+            if not fn_start <= tgt < fn_end: continue
+            k = tgt // 4
+        if (k + 7) * 4 > fn_end: continue
+        g_addr = adrp_add_target(img, k * 4)
+        if g_addr is None: continue
+        f = text[k] & 31
+        if f in (31, m): continue
+        if text[k + 2] != (0xf9400000 | (f << 5) | f): continue           # ldr xF, [xF]
+        if text[k + 3] != (0xb9400c00 | (f << 5) | f): continue           # ldr wF, [xF, #0xc] (current_frame)
+        w_cmp = text[k + 4]
+        if w_cmp != (0x6b00001f | (f << 16) | (m << 5)): continue         # cmp wM, wF
+        w_next, w_after = text[k + 5], text[k + 6]
+        targets = Function(module, fn_start, []).branch_targets()
+        if w_next & 0xff00001f == 0x54000002 and w_after == 0x52800020:   # b.hs wait_bb; mov w0, #1
+            wait_bb = (k + 5) * 4 + _signed((w_next >> 5) & 0x7ffff, 19) * 4
+            if not fn_start <= wait_bb < fn_end: continue
+            if text[wait_bb // 4] not in (0x2a1f03e0, 0x52800000): continue   # mov w0, wzr
+            if (k + 5) * 4 in targets: continue
+            mc_hits.append((fn_start, g_addr, ((k + 4) * 4 - fn_start, wait_bb - fn_start, m, f, int(w_cmp), int(w_next))))
+        elif w_next == 0x1a9f27e0 and w_after == 0xd65f03c0:              # cset w0, lo; ret
+            if (k + 5) * 4 in targets or (k + 6) * 4 in targets: continue
+            mu_hits.append((fn_start, g_addr, ((k + 4) * 4 - fn_start, m, f, int(w_cmp), int(w_next))))
+
+    if len(mc_hits) != 1:
+        raise MatchError(f'{len(mc_hits)} ModelComponent::tryFinalize sites in main (need one)')
+    if len(mu_hits) != 1:
+        raise MatchError(f'{len(mu_hits)} ModelUnit::isRenderFinished sites in main (need one)')
+    (mc_start, mc_global, mc_info), = mc_hits
+    (mu_start, mu_global, mu_info), = mu_hits
+    if mc_global != mu_global:
+        raise MatchError(f'gsys frame counter global mismatch ({mc_global:#x} vs {mu_global:#x})')
+
+    # Locate GameModelController::tryFinalize via its unique Camera/Compendium picker guard:
+    #   ldr xA,[xG,#8]; cbz xA,skip; ldr xA,[xA]; tst xA,#1; ldr xB,[xS,#0x18]; csel xA,xA,xzr,eq; cmp xB,xA; b.ne skip; mov w0,wzr; strb wzr,[xG]
+    gmc_hits, pos = [], 0
+    while True:
+        at = img.find(b'\x9f\x9a', pos, te)   # upper halfword of `csel xA, xA, xzr, eq` (0x9a9f0000)
+        if at < 0: break
+        pos = at + 1
+        if at < 2 or (at - 2) % 4 != 0: continue
+        i = (at - 2) // 4
+        if i < 5 or i + 5 >= len(text): continue
+        w_csel = text[i]
+        a = w_csel & 31
+        if a == 31 or w_csel != (0x9a9f0000 | (a << 5) | a): continue     # csel xA, xA, xzr, eq
+        if text[i - 2] != (0xf240001f | (a << 5)): continue               # tst xA, #1
+        if text[i - 3] != (0xf9400000 | (a << 5) | a): continue           # ldr xA, [xA]
+        w_cbz, w_ldptr, w_ldact = text[i - 4], text[i - 5], text[i - 1]
+        if w_cbz & 0xff00001f != (0xb4000000 | a): continue               # cbz xA, skip
+        if w_ldptr & 0xfffffc1f != (0xf9400400 | a): continue             # ldr xA, [xG, #8]
+        g = (w_ldptr >> 5) & 31
+        if g in (31, a): continue
+        if w_ldact & 0xfffffc00 != 0xf9400c00: continue                   # ldr xB, [xS, #0x18]
+        s, b = (w_ldact >> 5) & 31, w_ldact & 31
+        if s in (11, 12, 30, 31) or b in (31, a): continue
+        w_cmp, w_bne = text[i + 1], text[i + 2]
+        if w_cmp not in (0xeb00001f | (a << 16) | (b << 5), 0xeb00001f | (b << 16) | (a << 5)): continue
+        if w_bne & 0xff00001f != 0x54000001: continue                     # b.ne skip
+        skip_cbz = (i - 4) * 4 + _signed((w_cbz >> 5) & 0x7ffff, 19) * 4
+        skip_bne = (i + 2) * 4 + _signed((w_bne >> 5) & 0x7ffff, 19) * 4
+        if skip_cbz != skip_bne: continue
+        if text[i + 3] not in (0x2a1f03e0, 0x52800000): continue          # mov w0, wzr
+        if text[i + 4] != (0x3900001f | (g << 5)): continue               # strb wzr, [xG]
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        gmc_start, gmc_end = bounds
+        if not gmc_start + 20 <= skip_bne < gmc_end - 4: continue
+        si = skip_bne // 4
+        w_site = text[si]
+        if w_site & 0xffffffe0 != (0xf9400c00 | (s << 5)): continue       # ldr xD, [xS, #0x18]
+        d = w_site & 31
+        if d in (31, s): continue
+        # Verify the Camera/Compendium dispatch right before skip_bne to extract SceneMgr reg and SceneRenderer offset:
+        #   ldr xG, [xMgr]; ldr xG, [xG, #ren_off]; cbz xG, skip_bne; ldr xG, [xG, #cam_off]; cbnz xG, cam_guard
+        w_m, w_ren, w_cz, w_cam, w_cnz = text[si - 5], text[si - 4], text[si - 3], text[si - 2], text[si - 1]
+        if w_m & 0xfffffc00 != 0xf9400000 or (w_m & 31) != g: continue
+        mgr_reg = (w_m >> 5) & 31
+        if mgr_reg in (11, 12, 30, 31, s): continue
+        if w_ren & 0xffc003ff != (0xf9400000 | (g << 5) | g): continue
+        ren_off = ((w_ren >> 10) & 0xfff) << 3
+        if ren_off == 0: continue
+        if w_cz & 0xff00001f != (0xb4000000 | g): continue
+        if (si - 3) * 4 + _signed((w_cz >> 5) & 0x7ffff, 19) * 4 != skip_bne: continue
+        if w_cam & 0xffc003ff != (0xf9400000 | (g << 5) | g): continue
+        if w_cnz & 0xff00001f != (0xb5000000 | g): continue
+        guard_tgt = (si - 1) * 4 + _signed((w_cnz >> 5) & 0x7ffff, 19) * 4
+        if not (i - 7) * 4 <= guard_tgt <= (i - 5) * 4: continue
+        # Locate the SceneMgr global/GOT address loaded into mgr_reg earlier in GameModelController::tryFinalize so the shared scrub helper can address SceneMgr from any caller.
+        mgr_addr = mgr_is_got = None
+        for k in range(si - 6, gmc_start // 4 - 1, -1):
+            wk = text[k]
+            if wk & 0x9f00001f != (0x90000000 | mgr_reg): continue        # adrp xMgr, page
+            imm = (((wk >> 5) & 0x7ffff) << 2) | ((wk >> 29) & 3)
+            page = ((k * 4) & ~0xfff) + (_signed(imm, 21) << 12)
+            for j in range(k + 1, min(si - 5, k + 4)):
+                wj = text[j]
+                if wj & 0xffc003ff == (0xf9400000 | (mgr_reg << 5) | mgr_reg):   # ldr xMgr, [xMgr, #got_off]
+                    mgr_addr, mgr_is_got = page + (((wj >> 10) & 0xfff) << 3), True
+                    break
+                if wj & 0xff8003ff == (0x91000000 | (mgr_reg << 5) | mgr_reg):   # add xMgr, xMgr, #imm
+                    off = (wj >> 10) & 0xfff
+                    if wj & (1 << 22): off <<= 12
+                    mgr_addr, mgr_is_got = page + off, False
+                    break
+            if mgr_addr is not None: break
+        if mgr_addr is None: continue
+        gmc_hits.append((gmc_start, gmc_end, (skip_bne - gmc_start, s, d, mgr_addr, mgr_is_got, ren_off, int(w_site))))
+
+    if len(gmc_hits) != 1:
+        raise MatchError(f'{len(gmc_hits)} GameModelController::tryFinalize sites in main (need one)')
+    (gmc_start, gmc_end, gmc_raw), = gmc_hits
+
+    # Locate InstancedModel::isRenderFinished (GameModelController bit-8 direct callee) checking last_drawn_frame < current_frame against mc_global.
+    im_hits = []
+    seen_callees = set()
+    for ci in range(gmc_start // 4, gmc_end // 4):
+        w = text[ci]
+        if w & 0xfc000000 != 0x94000000: continue
+        callee = ci * 4 + _signed(w & 0x3ffffff, 26) * 4
+        if callee in seen_callees or callee not in module.functions: continue
+        seen_callees.add(callee)
+        ce = module.functions[callee]
+        c_targets = None
+        for k in range(callee // 4, ce // 4 - 5):
+            dec = _adrp_global_target(img, text, k, ce // 4)
+            if dec is None: continue
+            f, g_addr, nxt = dec
+            if g_addr != mc_global or nxt + 3 >= ce // 4: continue
+            if text[nxt] != (0xf9400000 | (f << 5) | f): continue         # ldr xF, [xF]
+            if text[nxt + 1] != (0xb9400c00 | (f << 5) | f): continue     # ldr wF, [xF, #0xc]
+            w_cmp, w_cset = text[nxt + 2], text[nxt + 3]
+            if w_cmp & 0xfffffc1f != (0x6b00001f | (f << 16)): continue   # cmp wM, wF
+            m = (w_cmp >> 5) & 31
+            if m in (31, f): continue
+            if w_cset & 0xffffffe0 != 0x1a9f27e0: continue                # cset wR, lo
+            r = w_cset & 31
+            if r == 31: continue
+            if c_targets is None: c_targets = Function(module, callee, []).branch_targets()
+            if (nxt + 3) * 4 in c_targets: continue
+            im_hits.append((callee, ((nxt + 2) * 4 - callee, m, f, r, int(w_cmp), int(w_cset))))
+    if len(im_hits) != 1:
+        raise MatchError(f'{len(im_hits)} InstancedModel::isRenderFinished sites called from GameModelController::tryFinalize (need one)')
+    (im_start, im_info), = im_hits
+
+    # Locate ScreenPicker::read's unique pointer-callback dispatch:
+    #   ldr xA, [xC]; mov x0, xC; ldr x1, [xS, #0x10]; ldr xA, [xA, #0x18]; blr xA; ldrb wB, [xC, #8]; b ...
+    spr_hits = []
+    for i in range(2, len(text) - 5):
+        w2 = text[i]
+        if w2 & 0xfffffc1f != 0xf9400801: continue                        # ldr x1, [xS, #0x10]
+        s = (w2 >> 5) & 31
+        if s in (0, 1, 31): continue
+        w0, w1, w3, w4, w5, w6 = text[i - 2], text[i - 1], text[i + 1], text[i + 2], text[i + 3], text[i + 4]
+        if w1 & 0xffe0ffff != 0xaa0003e0: continue                        # mov x0, xC
+        c = (w1 >> 16) & 31
+        if c in (0, 1, 31, s): continue
+        if w0 & 0xffffffe0 != (0xf9400000 | (c << 5)): continue           # ldr xA, [xC]
+        a = w0 & 31
+        if a in (0, 1, 31, c, s): continue
+        if w3 != (0xf9400c00 | (a << 5) | a): continue                    # ldr xA, [xA, #0x18]
+        if w4 != (0xd63f0000 | (a << 5)): continue                        # blr xA
+        if w5 & 0xffffffe0 != (0x39402000 | (c << 5)): continue           # ldrb wB, [xC, #8]
+        if w6 & 0xfc000000 != 0x14000000: continue                        # b ...
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        spr_hits.append((bounds[0], (i * 4 - bounds[0], s, int(w2)), i - 2, c))
+    if len(spr_hits) != 1:
+        raise MatchError(f'{len(spr_hits)} ScreenPicker::read pointer-callback sites in main (need one)')
+    (spr_start, spr_info, spr_cb_i, spr_c), = spr_hits
+    spr_end = module.functions[spr_start]
+    spr_layout = _verify_screen_picker_read(module, spr_start, spr_end, spr_cb_i, spr_info[1], spr_c)
+    spr_view_stride, spr_vcnt_off, spr_views_off, rbbuf_off, ub_off, stride_off, align_vt_off, tbl_off, field0_off, ptr_off = spr_layout
+
+    # Locate ScreenPicker::registerCallback's `mov wR, #2; strb wR, [xC, #0x37]` (cb->skip_frames) right after storing slot[0] ([xC, #0x35]) and slot[1] ([xC, #0x36]) modulo [x0, #slot_cap_off].
+    reg_hits = []
+    for i in range(16, len(text) - 1):
+        w = text[i]
+        if w & 0xffffffe0 != 0x52800040: continue                          # mov wR, #2
+        r = w & 31
+        if r == 31: continue
+        w1 = text[i + 1]
+        if w1 & 0xfffffc1f != (0x3900dc00 | r): continue                   # strb wR, [xC, #0x37]
+        c = (w1 >> 5) & 31
+        if c == 31: continue
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        fn_start, fn_end = bounds
+        win_lo = max(fn_start // 4, i - 18)
+        win = text[win_lo:i]
+        has_s0 = any(u & 0xffffffe0 == (0x3900d400 | (c << 5)) for u in win)    # strb w?, [xC, #0x35]
+        s1_pos = [k for k, u in enumerate(win) if u & 0xffffffe0 == (0x3900d800 | (c << 5))]
+        if not (has_s0 and s1_pos): continue
+        # Verify slot[1] comes from `ldr wCap, [xSp, #slot_cap_off]; udiv wQ, wN, wCap; msub wS1, wQ, wCap, wN; strb wS1, [xC, #0x36]`.
+        reg_words, reg_written = _fn_written_regs(module, fn_start, fn_end)
+        sp_at = _entry_x0_regs(reg_words, reg_written)
+        reg_targets = Function(module, fn_start, []).branch_targets()
+        s1_idx = win_lo - fn_start // 4 + s1_pos[-1]
+        s1_reg = reg_words[s1_idx] & 31
+        slot_cap_off = None
+        if s1_reg != 31:
+            for mi in range(s1_idx - 1, max(-1, s1_idx - 6), -1):
+                wm = reg_words[mi]
+                if wm & 0xffe08000 != 0x1b008000 or (wm & 31) != s1_reg: continue   # msub wS1, wQ, wCap, wN
+                if any(s1_reg in reg_written[k] or _is_branch_or_call(reg_words[k]) for k in range(mi + 1, s1_idx)): continue
+                q_reg, cap_reg, n_reg = (wm >> 5) & 31, (wm >> 16) & 31, (wm >> 10) & 31
+                if cap_reg == 31: continue
+                for ui in range(mi - 1, max(-1, mi - 4), -1):
+                    wu = reg_words[ui]
+                    if wu & 0xffe0fc00 != 0x1ac00800: continue                      # udiv wQ, wN, wCap
+                    if (wu & 31) != q_reg or ((wu >> 5) & 31) != n_reg or ((wu >> 16) & 31) != cap_reg: continue
+                    if any(reg_written[k] & {q_reg, cap_reg, n_reg} or _is_branch_or_call(reg_words[k]) for k in range(ui + 1, mi)): continue
+                    for ci in range(ui - 1, max(-1, ui - 6), -1):
+                        if _is_branch_or_call(reg_words[ci]): break
+                        dc = _dec_ldr_w_imm(reg_words[ci])
+                        if dc is not None and dc[0] == cap_reg and dc[1] in sp_at[ci] and 0 < dc[2] < 0x1000:
+                            if not any(fn_start + k * 4 in reg_targets for k in range(ci + 1, s1_idx + 1)):
+                                slot_cap_off = dc[2]
+                            break
+                        if cap_reg in reg_written[ci]: break
+                    if slot_cap_off is not None: break
+                if slot_cap_off is not None: break
+        if slot_cap_off is None: continue
+        reg_hits.append((fn_start, (i * 4 - fn_start, r, int(w)), slot_cap_off))
+    if len(reg_hits) != 1:
+        raise MatchError(f'{len(reg_hits)} ScreenPicker::registerCallback skip_frames sites in main (need one)')
+    (reg_start, reg_info, slot_cap_off), = reg_hits
+
+    # Locate PreActorModelHandle::freeWrapper's `mov x0, xW; bl free; str xzr, [xH, #8]` right after destroying wrapper->0x30 and wrapper->8.
+    fw_hits = []
+    for i in range(10, len(text)):
+        w = text[i]
+        if w & 0xfffffc1f != 0xf900041f: continue                          # str xzr, [xH, #8]
+        h = (w >> 5) & 31
+        if h == 31: continue
+        if text[i - 1] & 0xfc000000 != 0x94000000: continue                # bl free
+        w_mov = text[i - 2]
+        if w_mov & 0xffe0ffff != 0xaa0003e0: continue                      # mov x0, xW
+        wr = (w_mov >> 16) & 31
+        if wr in (0, 30, 31, h): continue
+        if text[i - 3] & 0xfc000000 != 0x94000000: continue                # bl dtor_8
+        if text[i - 4] != (0x91002000 | (wr << 5)): continue               # add x0, xW, #8
+        if text[i - 5] & 0xfc000000 != 0x94000000: continue                # bl dtor_30
+        if text[i - 6] != 0xaa1f03e1: continue                             # mov x1, xzr
+        if text[i - 7] != (0x9100c000 | (wr << 5)): continue               # add x0, xW, #0x30
+        if not any(text[k] == (0xf9400400 | (h << 5) | wr) for k in range(i - 10, i - 7)): continue   # ldr xW, [xH, #8]
+        bounds = fn_of(i * 4)
+        if bounds is None: continue
+        fn_start, _ = bounds
+        if (i - 2) * 4 in Function(module, fn_start, []).branch_targets(): continue
+        fw_hits.append((fn_start, ((i - 2) * 4 - fn_start, wr, int(w_mov))))
+    if len(fw_hits) != 1:
+        raise MatchError(f'{len(fw_hits)} PreActorModelHandle::freeWrapper sites in main (need one)')
+    (fw_start, fw_info), = fw_hits
+
+    # Locate ScreenPicker::update (unique direct caller of ScreenPicker::read) to verify ScreenPicker layout and extract LockMutex / UnlockMutex and ScreenPickerMgr offset.
+    spu_callers = []
+    for i, w in enumerate(text):
+        if w & 0xfc000000 != 0x94000000: continue
+        if i * 4 + _signed(w & 0x3ffffff, 26) * 4 != spr_start: continue
+        bounds = fn_of(i * 4)
+        if bounds is not None and bounds[0] not in [b[0] for b in spu_callers]:
+            spu_callers.append(bounds)
+    if len(spu_callers) != 1:
+        raise MatchError(f'{len(spu_callers)} ScreenPicker::update callers of ScreenPicker::read (need one)')
+    (spu_start, spu_end), = spu_callers
+    lock_fn, unlock_fn, mutex_off, spu_view_stride, spu_vcnt_off, spu_views_off, list_off, head_off, noff_off = _verify_screen_picker_update(module, spu_start, spu_end)
+    if (spr_view_stride, spr_vcnt_off, spr_views_off) != (spu_view_stride, spu_vcnt_off, spu_views_off):
+        raise MatchError(f'ScreenPicker::read/update view layout mismatch ({spr_view_stride:#x}/{spr_vcnt_off:#x}/{spr_views_off:#x} vs {spu_view_stride:#x}/{spu_vcnt_off:#x}/{spu_views_off:#x})')
+    if len({spr_vcnt_off, spr_views_off, slot_cap_off, mutex_off}) != 4:
+        raise MatchError(f'ScreenPicker field offset collision ({spr_vcnt_off:#x}, {spr_views_off:#x}, {slot_cap_off:#x}, {mutex_off:#x})')
+    if len({ub_off, ub_off + tbl_off, rbbuf_off, stride_off, list_off, head_off, noff_off}) != 7:
+        raise MatchError('ScreenPicker::View field offset collision')
+
+    # Find ScreenPickerMgr::update (caller of ScreenPicker::update passing [x0, #8] for picker #0) and its caller loading [SceneRenderer, #spm_off].
+    spm_updaters = set()
+    for i, w in enumerate(text):
+        if w & 0xfc000000 != 0x94000000: continue
+        if i * 4 + _signed(w & 0x3ffffff, 26) * 4 != spu_start: continue
+        if i >= 2 and any(u & 0xfffffc1f == 0xf9400400 for u in text[i - 2:i]):   # ldr x0, [x?, #8]
+            bounds = fn_of(i * 4)
+            if bounds is not None: spm_updaters.add(bounds[0])
+    if len(spm_updaters) != 1:
+        raise MatchError(f'{len(spm_updaters)} ScreenPickerMgr::update callers of ScreenPicker::update (need one)')
+    spm_upd, = spm_updaters
+    spm_offs = set()
+    for i, w in enumerate(text):
+        if w & 0xfc000000 != 0x94000000: continue
+        if i * 4 + _signed(w & 0x3ffffff, 26) * 4 != spm_upd: continue
+        for u in text[max(0, i - 3):i]:
+            if u & 0xffc0001f == 0xf9400000:                              # ldr x0, [xR, #spm_off]
+                off = ((u >> 10) & 0xfff) << 3
+                if off > 0: spm_offs.add(off)
+    if len(spm_offs) != 1:
+        raise MatchError(f'{len(spm_offs)} ScreenPickerMgr offsets on SceneRenderer (need one)')
+    spm_off, = spm_offs
+
+    gmc_info = gmc_raw + (spm_off, lock_fn, unlock_fn)
+    layout = (spr_view_stride, mutex_off, spr_vcnt_off, spr_views_off, list_off, head_off, noff_off,
+              slot_cap_off, rbbuf_off, ub_off, stride_off, align_vt_off, tbl_off, field0_off, ptr_off)
+    found = {'mc': mc_info, 'mu': mu_info, 'im': im_info, 'spr': spr_info, 'reg': reg_info, 'gmc': gmc_info, 'fw': fw_info, 'layout': layout}
+    others = {
+        'model unit render finished': mu_start,
+        'instanced model render finished': im_start,
+        'screen picker read': spr_start,
+        'screen picker register callback': reg_start,
+        'game model controller try finalize': gmc_start,
+        'pre actor model free wrapper': fw_start,
+    }
+    return mc_start, found, others
+
+
+def stub_screen_pick_finalization(ctx):
+    """Hold model finalization 3 extra frames, consume-once ScreenPicker::read, bump skip_frames 2->3, and scrub ScreenPicker #0 callbacks and readback_buf on GameModelController and PreActorModelWrapper teardown."""
+    from nso_asm import ADDI, ADRP, B, BL, BLR, CMPR, LDP, LDP_POST, LDRX, MOVX, NOP, STP, STP_PRE, STRX
+    here, emit, st_site, st_put = ctx.here, ctx.emit, ctx.site, ctx.put
+    mc_off, wait_off, mc_m, mc_f, mc_cmp_w, mc_bhs_w = ctx.found['mc']
+    mu_off, mu_m, mu_f, mu_cmp_w, mu_cset_w = ctx.found['mu']
+    im_off, im_m, im_f, im_r, im_cmp_w, im_cset_w = ctx.found['im']
+    spr_off, spr_s, spr_site_w = ctx.found['spr']
+    reg_off, reg_r, reg_site_w = ctx.found['reg']
+    gmc_off, gmc_s, gmc_d, mgr_addr, mgr_is_got, ren_off, gmc_site_w, spm_off, lock_fn, unlock_fn = ctx.found['gmc']
+    fw_off, fw_w, fw_site_w = ctx.found['fw']
+    (view_stride, mutex_off, vcnt_off, views_off, list_off, head_off, noff_off,
+     slot_cap_off, rbbuf_off, ub_off, stride_off, align_vt_off, tbl_off, field0_off, ptr_off) = ctx.found['layout']
+
+    # 1. ModelComponent::tryFinalize: require max_drawn_frame + 3 < current_frame when max_drawn_frame != 0.
+    mc_at, mc_wait, mc_allow = ctx.base + mc_off, ctx.base + wait_off, ctx.base + mc_off + 8
+    st_site(mc_at, struct.pack('<II', mc_cmp_w, mc_bhs_w).hex())
+    start = here()
+    for w in (0x34000060 | mc_m,                                # cbz wM, +12 (never drawn: compare 0 vs wF)
+              0x31000c00 | (mc_m << 5) | mc_m,                  # adds wM, wM, #3
+              0x54000062,                                       # b.hs +12 (carry / overflow -> wait)
+              0x6b00001f | (mc_f << 16) | (mc_m << 5),          # cmp wM, wF
+              0x54000043):                                      # b.lo +8 (< current_frame -> allow)
+        emit(w)
+    emit(B(here(), mc_wait))
+    emit(B(here(), mc_allow))
+    st_put(mc_at, [B(mc_at, start), NOP], 'wait 3 extra frames for ScreenPicker readback before freeing model/actor')
+
+    # 2. ModelUnit::isRenderFinished: same 3-frame margin for CrowdModel / ReplaceModel / SpecialFigure / Terrain.
+    mu_base = ctx.others['model unit render finished']
+    mu_at = mu_base + mu_off
+    st_site(mu_at, struct.pack('<II', mu_cmp_w, mu_cset_w).hex())
+    start = here()
+    for w in (0x340000a0 | mu_m,                                # cbz wM, +20 (never drawn: compare 0 vs wF)
+              0x31000c00 | (mu_m << 5) | mu_m,                  # adds wM, wM, #3
+              0x54000063,                                       # b.lo +12 (no carry -> compare)
+              0x2a1f03e0,                                       # mov w0, wzr
+              0xd65f03c0,                                       # ret
+              0x6b00001f | (mu_f << 16) | (mu_m << 5),          # cmp wM, wF
+              0x1a9f27e0,                                       # cset w0, lo
+              0xd65f03c0):                                      # ret
+        emit(w)
+    st_put(mu_at, [B(mu_at, start), NOP], 'wait 3 extra frames for ScreenPicker readback in ModelUnit::isRenderFinished')
+
+    # 3. InstancedModel::isRenderFinished (GameModelController bit-8 path): same 3-frame margin.
+    im_base = ctx.others['instanced model render finished']
+    im_at = im_base + im_off
+    st_site(im_at, struct.pack('<II', im_cmp_w, im_cset_w).hex())
+    start = here()
+    for w in (0x340000a0 | im_m,                                # cbz wM, +20
+              0x31000c00 | (im_m << 5) | im_m,                  # adds wM, wM, #3
+              0x54000063,                                       # b.lo +12
+              0x2a1f03e0 | im_r):                               # mov wR, wzr
+        emit(w)
+    emit(B(here(), im_at + 8))
+    emit(0x6b00001f | (im_f << 16) | (im_m << 5))               # cmp wM, wF
+    emit(0x1a9f27e0 | im_r)                                     # cset wR, lo
+    emit(B(here(), im_at + 8))
+    st_put(im_at, [B(im_at, start), NOP], 'wait 3 extra frames for ScreenPicker readback in InstancedModel::isRenderFinished')
+
+    # 4. ScreenPicker::read: zero [slot+0x10] right after loading ptr so skipped Analyze passes or late GPU writes never replay a stale pointer.
+    spr_base = ctx.others['screen picker read']
+    spr_at = spr_base + spr_off
+    st_site(spr_at, struct.pack('<I', spr_site_w).hex())
+    start = here()
+    emit(LDRX(1, spr_s, 2))                                     # ldr x1, [xS, #0x10] (original)
+    emit(STRX(31, spr_s, 2))                                    # str xzr, [xS, #0x10] (consume once)
+    emit(B(here(), spr_at + 4))
+    st_put(spr_at, [B(spr_at, start)], 'zero ScreenPicker readback pointer slot after reading so stale pointers cannot replay')
+
+    # 5. ScreenPicker::registerCallback: initialize cb->skip_frames to 3 (not 2) so update(F1) does not read the unwritten circular-ring slot[p] before draw(F1) writes it.
+    reg_base = ctx.others['screen picker register callback']
+    reg_at = reg_base + reg_off
+    st_site(reg_at, struct.pack('<I', reg_site_w).hex())
+    st_put(reg_at, [0x52800060 | reg_r], 'initialize ScreenPicker callback skip_frames to 3 so unwritten ping-pong slot is not read on frame F1')
+
+    # Shared AAPCS64 helper scrub_sp0(x0 = P): zero *P and, under ScreenPicker #0's mutex, clear any active callback holding P and any readback_buf slot holding P.
+    scrub_sp0 = here()
+    ops = [
+        ('cbz64', 0, 'ret_early'),                              # cbz x0, ret_early
+        STRX(31, 0, 0),                                         # str xzr, [x0] (*P = 0)
+        ('adrp', 12, mgr_addr),                                 # adrp x12, page(mgr_addr)
+        (LDRX(12, 12, (mgr_addr & 0xfff) // 8) if mgr_is_got else ADDI(12, 12, mgr_addr & 0xfff)),
+        ('cbz64', 12, 'ret_early'),
+        LDRX(12, 12, 0),                                        # ldr x12, [x12] (SceneMgr)
+        ('cbz64', 12, 'ret_early'),
+        LDRX(12, 12, ren_off // 8),                             # ldr x12, [x12, #ren_off] (SceneRenderer)
+        ('cbz64', 12, 'ret_early'),
+        LDRX(12, 12, spm_off // 8),                             # ldr x12, [x12, #spm_off] (ScreenPickerMgr)
+        ('cbz64', 12, 'ret_early'),
+        LDRX(12, 12, 1),                                        # ldr x12, [x12, #8] (ScreenPicker #0)
+        ('cbz64', 12, 'ret_early'),
+        STP_PRE(27, 30, 31, -80),
+        STP(19, 20, 31, 16),
+        STP(21, 22, 31, 32),
+        STP(23, 24, 31, 48),
+        STP(25, 26, 31, 64),
+        MOVX(20, 0),                                            # x20 = P
+        MOVX(21, 12),                                           # x21 = ScreenPicker #0
+        ADDI(0, 21, mutex_off),                                 # &sp->mutex
+        ('bl', lock_fn),
+        0xb9400000 | ((vcnt_off // 4) << 10) | (21 << 5) | 27,  # ldr w27, [x21, #vcnt_off] (view_count)
+        0x7100001f | (27 << 5),                                 # cmp w27, #0
+        ('bcond', 0xd, 'unlock'),                               # b.le unlock
+        LDRX(26, 21, views_off // 8),                           # ldr x26, [x21, #views_off] (views array)
+        ('cbz64', 26, 'unlock'),
+        ('label', 'view_loop'),
+        # Scrub active ScreenPickCallbacks in view->list:
+        ADDI(22, 26, list_off),                                 # sentinel = &view->list
+        LDRX(23, 26, head_off // 8),                            # node = view->list.head
+        ('cbz64', 23, 'scrub_rb'),
+        CMPR(23, 22),
+        ('bcond', 0x0, 'scrub_rb'),                             # b.eq scrub_rb
+        0xb9800000 | ((noff_off // 4) << 10) | (26 << 5) | 24,  # ldrsw x24, [x26, #noff_off] (node_off)
+        ('label', 'cb_loop'),
+        0xcb000000 | (24 << 16) | (23 << 5) | 25,               # sub x25, x23, x24 (cb = node - node_off)
+        LDRX(23, 23, 1),                                        # next = node->next
+        0x39402000 | (25 << 5) | 8,                             # ldrb w8, [x25, #8] (cb->flags)
+        ('tbz', 8, 1, 'next_cb'),                               # tbz w8, #1, next_cb
+        MOVX(0, 25),
+        LDRX(8, 25, 0),
+        LDRX(8, 8, 2),                                          # cb->getPtr() (vtable + 0x10)
+        BLR(8),
+        CMPR(0, 20),                                            # getPtr() == P?
+        ('bcond', 0x1, 'next_cb'),                              # b.ne next_cb
+        MOVX(0, 25),
+        MOVX(1, 31),                                            # NULL
+        LDRX(8, 25, 0),
+        LDRX(8, 8, 3),                                          # cb->setPtr(NULL) (vtable + 0x18)
+        BLR(8),
+        ('label', 'next_cb'),
+        ('cbz64', 23, 'scrub_rb'),
+        CMPR(23, 22),
+        ('bcond', 0x1, 'cb_loop'),                              # b.ne cb_loop
+        # Scrub all readback_buf[0..slot_count-1] slots in this view using the verified ub vtable getAlign() and member-table chain:
+        ('label', 'scrub_rb'),
+        0xb9400000 | ((slot_cap_off // 4) << 10) | (21 << 5) | 22,  # ldr w22, [x21, #slot_cap_off] (slot_count)
+        0x7100001f | (22 << 5),                                 # cmp w22, #0
+        ('bcond', 0xd, 'next_view'),                            # b.le next_view
+        LDRX(23, 26, rbbuf_off // 8),                           # ldr x23, [x26, #rbbuf_off] (view->readback_buf)
+        ('cbz64', 23, 'next_view'),
+        0xb9400000 | ((stride_off // 4) << 10) | (26 << 5) | 24,  # ldr w24, [x26, #stride_off] (stride)
+        ADDI(25, 26, ub_off),                                   # x25 = &view->ub
+        LDRX(8, 25, 0),                                         # ub->vtable
+        ('cbz64', 8, 'next_view'),
+        LDRX(8, 8, align_vt_off // 8),                          # ub->vtable[+align_vt_off] (getAlign)
+        ('cbz64', 8, 'next_view'),
+        MOVX(0, 25),                                            # this = &view->ub
+        BLR(8),                                                 # w0 = align
+        ('cbz32', 0, 'next_view'),
+        0x0b000000 | (0 << 16) | (24 << 5) | 10,                # add w10, w24, w0
+        0x51000400 | (10 << 5) | 10,                            # sub w10, w10, #1
+        0x4b0003e0 | (0 << 16) | 11,                            # neg w11, w0
+        0x0a000000 | (11 << 16) | (10 << 5) | 10,               # and w10, w10, w11 (aligned_stride, zero-extended in x10)
+        ('cbz32', 10, 'next_view'),
+        LDRX(11, 25, tbl_off // 8),                             # ldr x11, [x25, #tbl_off] (member offset table)
+        ('cbz64', 11, 'next_view'),
+        LDRX(11, 11, 0),
+        ('cbz64', 11, 'next_view'),
+        0xb9400000 | ((field0_off // 4) << 10) | (11 << 5) | 11,  # ldr w11, [x11, #field0_off] (field0 offset)
+        0x8b000000 | (11 << 16) | (23 << 5) | 23,               # add x23, x23, x11
+        ('label', 'rb_loop'),
+        LDRX(12, 23, ptr_off // 8),                             # ldr x12, [x23, #ptr_off] (slot->ptr)
+        CMPR(12, 20),                                           # == P?
+        ('bcond', 0x1, 'rb_next'),                              # b.ne rb_next
+        STRX(31, 23, ptr_off // 8),                             # str xzr, [x23, #ptr_off]
+        ('label', 'rb_next'),
+        0x8b000000 | (10 << 16) | (23 << 5) | 23,               # add x23, x23, x10
+        0x71000400 | (22 << 5) | 22,                            # subs w22, w22, #1
+        ('bcond', 0x1, 'rb_loop'),                              # b.ne rb_loop
+        ('label', 'next_view'),
+        ADDI(26, 26, view_stride),                              # view += view_stride
+        0x71000400 | (27 << 5) | 27,                            # subs w27, w27, #1
+        ('bcond', 0x1, 'view_loop'),                            # b.ne view_loop
+        ('label', 'unlock'),
+        ADDI(0, 21, mutex_off),
+        ('bl', unlock_fn),
+        LDP(25, 26, 31, 64),
+        LDP(23, 24, 31, 48),
+        LDP(21, 22, 31, 32),
+        LDP(19, 20, 31, 16),
+        LDP_POST(27, 30, 31, 80),
+        ('label', 'ret_early'),
+        0xd65f03c0,                                             # ret
+    ]
+    labels, pc = {}, scrub_sp0
+    for op in ops:
+        if isinstance(op, tuple) and op[0] == 'label': labels[op[1]] = pc
+        else: pc += 4
+    for op in ops:
+        if isinstance(op, tuple):
+            kind = op[0]
+            if kind == 'label': continue
+            cur = here()
+            if kind == 'cbz64':
+                off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+                emit(0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
+            elif kind == 'cbz32':
+                off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+                emit(0x34000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
+            elif kind == 'bcond':
+                off = labels[op[2]] - cur; assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+                emit(0x54000000 | (((off >> 2) & 0x7ffff) << 5) | op[1])
+            elif kind == 'tbz':
+                off = labels[op[3]] - cur; assert -(1 << 15) <= off < (1 << 15) and off % 4 == 0
+                emit(0x36000000 | ((op[2] & 0x1f) << 19) | (((off >> 2) & 0x3fff) << 5) | op[1])
+            elif kind == 'adrp':
+                emit(ADRP(op[1], cur, op[2]))
+            elif kind == 'bl':
+                emit(BL(cur, op[1]))
+            elif kind == 'b':
+                emit(B(cur, op[1]))
+        else:
+            emit(op)
+
+    # 6. GameModelController::tryFinalize: scrub this->0x20 from ScreenPicker #0 callbacks and readback_buf.
+    gmc_base = ctx.others['game model controller try finalize']
+    gmc_at = gmc_base + gmc_off
+    st_site(gmc_at, struct.pack('<I', gmc_site_w).hex())
+    start = here()
+    emit(LDRX(11, gmc_s, 4))                                    # ldr x11, [xS, #0x20]
+    emit(0xb40000a0 | 11)                                       # cbz x11, +20 (skip call)
+    emit(STP_PRE(gmc_s, 30, 31, -16))                           # stp xS, x30, [sp, #-16]!
+    emit(MOVX(0, 11))                                           # mov x0, x11
+    emit(BL(here(), scrub_sp0))                                 # bl scrub_sp0
+    emit(LDP_POST(gmc_s, 30, 31, 16))                           # ldp xS, x30, [sp], #16
+    emit(LDRX(gmc_d, gmc_s, 3))                                 # ldr xD, [xS, #0x18] (original)
+    emit(B(here(), gmc_at + 4))
+    st_put(gmc_at, [B(gmc_at, start)], 'clear *GameModelController->0x20 and scrub ScreenPicker #0 callbacks and readback_buf on tryFinalize')
+
+    # 7. PreActorModelHandle::freeWrapper: scrub &wrapper->0x40 before freeing PreActorModelWrapper.
+    fw_base = ctx.others['pre actor model free wrapper']
+    fw_at = fw_base + fw_off
+    st_site(fw_at, struct.pack('<I', fw_site_w).hex())
+    start = here()
+    emit(STP_PRE(fw_w, 30, 31, -16))                            # stp xW, x30, [sp, #-16]!
+    emit(ADDI(0, fw_w, 0x40))                                   # add x0, xW, #0x40 (&wrapper->0x40)
+    emit(BL(here(), scrub_sp0))                                 # bl scrub_sp0
+    emit(LDP_POST(fw_w, 30, 31, 16))                            # ldp xW, x30, [sp], #16
+    emit(MOVX(0, fw_w))                                         # mov x0, xW (original)
+    emit(B(here(), fw_at + 4))
+    st_put(fw_at, [B(fw_at, start)], 'clear wrapper->0x40 and scrub ScreenPicker #0 callbacks and readback_buf before freeing PreActorModelWrapper')
+
+
+totk_screen_pick_finalization = {
+    'name': 'screen-pick model finalization lifetime',
+    'anchor': 'ModelComponent::tryFinalize max(last_drawn_frame) vs gsys frame counter',
+    'others': _pick_others, 'locate': _locate_screen_pick_finalization, 'stub': stub_screen_pick_finalization,
+    'reviewed': [
+        {'mc': (0x84, 0x18c, 9, 8, 0x6b08013f, 0x54000822),
+         'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
+         'im': (0xdc, 8, 9, 21, 0x6b09011f, 0x1a9f27f5),
+         'spr': (0x1e8, 21, 0xf9400aa1),
+         'reg': (0xe4, 8, 0x52800048),
+         'gmc': (0x40, 0, 8, 0x395dc78, True, 0x128, 0xf9400c08, 0xb00, 0x2bb7a60, 0x2bb7a70),
+         'fw': (0x40, 20, 0xaa1403e0),
+         'layout': (0x158, 0x28, 0x8, 0x10, 0x120, 0x128, 0x134, 0x24, 0x98, 0x80, 0xc0, 0x28, 0x10, 0x4, 0x10)},   # Switch 1 1.4.3
+        {'mc': (0x8c, 0x194, 9, 8, 0x6b08013f, 0x54000822),
+         'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
+         'im': (0xdc, 8, 9, 21, 0x6b09011f, 0x1a9f27f5),
+         'spr': (0x1e8, 21, 0xf9400aa1),
+         'reg': (0xe4, 8, 0x52800048),
+         'gmc': (0x40, 0, 8, 0x3ac0c58, True, 0x128, 0xf9400c08, 0xb00, 0x2cce540, 0x2cce550),
+         'fw': (0x40, 20, 0xaa1403e0),
+         'layout': (0x158, 0x28, 0x8, 0x10, 0x120, 0x128, 0x134, 0x24, 0x98, 0x80, 0xc0, 0x28, 0x10, 0x4, 0x10)},   # Switch 1 1.5.0
+        {'mc': (0x88, 0x190, 9, 8, 0x6b08013f, 0x54000822),
+         'mu': (0x48, 8, 9, 0x6b09011f, 0x1a9f27e0),
+         'im': (0xe0, 8, 9, 21, 0x6b09011f, 0x1a9f27f5),
+         'spr': (0x1ec, 21, 0xf9400aa1),
+         'reg': (0xb4, 8, 0x52800048),
+         'gmc': (0x44, 0, 8, 0x3aa2e30, True, 0x128, 0xf9400c08, 0xc50, 0x2c99110, 0x2c99120),
+         'fw': (0x44, 20, 0xaa1403e0),
+         'layout': (0x158, 0x28, 0x8, 0x10, 0x120, 0x128, 0x134, 0x24, 0x98, 0x80, 0xc0, 0x28, 0x10, 0x4, 0x10)},   # Switch 2 1.4.3
+    ],
+}
+
+totk_screen_pick_finalization_binding = [{
+    'what': 'screen-pick model finalization lifetime',
+    'now': 'game',
+    'goal': 'game',
+    'purpose': 'race',
+    'why': "fixes a guest use-after-free in TotK's Ultrahand/Recall ScreenPicker (issues #2155, #4232): ModelComponent::tryFinalize, ModelUnit::isRenderFinished and "
+           'InstancedModel::isRenderFinished (GameModelController bit-8 path) only wait 1 frame while ScreenPicker reads GameModelController->0x20 back during frame F+2 render '
+           '(consumed by BaseProcExecutor on frame F+3, and leaving the readback slot non-zero); ScreenPicker::registerCallback sets skip_frames=2 instead of 3 on unzeroed '
+           'circular-ring slots so update(F1) reads the unwritten ping-pong slot; and neither GameModelController::tryFinalize nor PreActorModelHandle::freeWrapper scrubs '
+           'ScreenPicker #0 callbacks and readback_buf[]; located structurally across all seven functions without fixed addresses or whole-function fingerprints; Ultrahand/Recall '
+           'Analyze pick path is specific to TotK',
+    'checked': 'Switch 1 1.4.3 main: all seven functions (ModelComponent::tryFinalize, ModelUnit::isRenderFinished, InstancedModel::isRenderFinished, ScreenPicker::read, '
+               'ScreenPicker::registerCallback, GameModelController::tryFinalize, PreActorModelHandle::freeWrapper) located uniquely and verified by full patch_nso.py rewrite, '
+               "stub disassembly, and synthetic image tests; Switch 1 1.5.0 main: the same seven, ModelComponent::tryFinalize's loop closed by b.eq out; b loop instead of b.ne loop, "
+               'the other six at the same offsets in their functions and the same ScreenPicker layout, every rewritten site emulated; Switch 2 Edition 1.4.3 main (6fc84352…): '
+               'all seven functions located uniquely (SceneRenderer+0xc50 for ScreenPickerMgr; GameModelController->0x20 and PreActorModelWrapper->0x40 verified by disassembly) '
+               'and verified by full patch_nso.py rewrite and stub disassembly (patched Switch 2 gameplay and iOS remain untested)',
+}]
 
 
 def find_sora_allocator_multiplier(fn):
@@ -1487,89 +4640,73 @@ def locate_monolith_region_lock_s2(module):
 
 
 def locate_unity_2018_threaded_stream_buffer(module):
-    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.3/2018.4 variants."""
+    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.1/2018.3/2018.4 variants, whatever registers and stack slots the compiler chose."""
     img = module.image
-    fn_of, scan_words = locator_searches(module)
+    fn_of, _ = locator_searches(module)
 
-    # 1. reader going to sleep: spin 999 iterations, then stlr "reader sleeping" (+0x118) + ldr write_pos (+0x80).
-    fn1_hits = scan_words((0x91046268, 0x889ffd19, 0x91020268, 0xb9400108))
-    fn1_fn = fn_of(fn1_hits[0]) if len(fn1_hits) == 1 else None
-    if fn1_fn is None:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader sleep site, found {len(fn1_hits)}')
-    fn1_s, _ = fn1_fn
-    fn1_at = fn1_hits[0] + 12
-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
-               for q in range(max(fn1_s, fn1_hits[0] - 0x40), fn1_hits[0], 4)):
-        raise MatchError('ThreadedStreamBuffer reader sleep missing spin limit check')
+    def words(at, n):
+        return struct.unpack_from(f'<{n}I', img, at) if at + 4 * n <= module.text_end else (0,) * n
 
-    # 2. reader: two inline (+0xd8) checks + one tail (stack slot [sp, #0x18]) check after stlr read_pos (+0x40).
-    fn2_by_fn = {}
-    for p in scan_words((0x91010269, 0x889ffd28, 0x91036268, 0xb9400108)):
-        fn = fn_of(p)
-        if fn is not None:
-            fn2_by_fn.setdefault(fn, []).append(p + 12)
-    fn2_cands = []
-    for (s2, e2), pair_sites in fn2_by_fn.items():
-        if len(pair_sites) != 2:
+    def store_release(at):
+        """add xA, xB, #off; stlr wV, [xA] at `at` → (xB, off)"""
+        add, stlr = words(at, 2)
+        if add & 0xffc00000 == 0x91000000 and stlr & 0xfffffc00 == 0x889ffc00 and stlr >> 5 & 31 == add & 31:
+            return add >> 5 & 31, add >> 10 & 0xfff
+        return None
+
+    # Each site by (word stored, word loaded): "add; stlr" followed at once by "add xC, xB, #off; ldr wD, [xC]" (direct), or by "cmp wN, #1; b.eq; ldr xC, [sp, #slot]; ldr wD, [xC]; cbz wD"
+    # (tail: the flag's address comes from the stack).
+    direct, tail = {}, {}
+    pos = img.find(b'\x9f\x88', 0, module.text_end)
+    while pos >= 0:
+        p = pos - 6
+        pos = img.find(b'\x9f\x88', pos + 1, module.text_end)
+        if p < 0 or p % 4 or (stored := store_release(p)) is None or stored[1] not in (0x40, 0x80, 0xd8, 0x118):
             continue
-        tail_sites = [
-            q + 20 for q in range(s2, e2 - 24, 4)
-            if struct.unpack_from('<3I', img, q) == (0x91010269, 0x889ffd28, 0x7100069f)
-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400fe8, 0xb9400108)
-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
-        ]
-        if len(tail_sites) == 1:
-            fn2_cands.append((s2, pair_sites + tail_sites))
-    if len(fn2_cands) != 1:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader, found {len(fn2_cands)}')
-    fn2_s, fn2_sites = fn2_cands[0]
+        base, off = stored
+        w2, w3, w4, w5, w6 = words(p + 8, 5)
+        if w2 & 0xffc003e0 == 0x91000000 | base << 5 and w3 & 0xfffffc00 == 0xb9400000 and w3 >> 5 & 31 == w2 & 31:
+            direct.setdefault((off, w2 >> 10 & 0xfff), []).append(p + 12)
+        elif (w2 & 0xfffffc1f == 0x7100041f and w3 & 0xff00001f == 0x54000000 and w4 & 0xffc003e0 == 0xf94003e0
+              and w5 & 0xfffffc00 == 0xb9400000 and w5 >> 5 & 31 == w4 & 31 and w6 & 0xff00001f == 0x34000000 | w5 & 31):
+            tail.setdefault(off, []).append(p + 20)
 
-    # 3. writer: two inline (+0x118) checks + one tail (stack slot [sp, #0x10]) check after stlr write_pos (+0x80).
-    fn3_by_fn = {}
-    for p in scan_words((0x91020269, 0x889ffd28, 0x91046268, 0xb9400108)):
-        fn = fn_of(p)
-        if fn is not None:
-            fn3_by_fn.setdefault(fn, []).append(p + 12)
-    fn3_cands = []
-    for (s3, e3), pair_sites in fn3_by_fn.items():
-        if len(pair_sites) != 2:
-            continue
-        tail_sites = [
-            q + 20 for q in range(s3, e3 - 24, 4)
-            if struct.unpack_from('<3I', img, q) == (0x91020269, 0x889ffd28, 0x7100069f)
-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400be8, 0xb9400108)
-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
-        ]
-        if len(tail_sites) == 1:
-            fn3_cands.append((s3, pair_sites + tail_sites))
-    if len(fn3_cands) != 1:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer, found {len(fn3_cands)}')
-    fn3_s, fn3_sites = fn3_cands[0]
+    def sleep(name, stored, loaded):
+        # A side going to sleep spins about 1,000 times first (cmp #999 or #1000), then sets its flag and loads the other side's position again.
+        hits = direct.get((stored, loaded), [])
+        fn = fn_of(hits[0]) if len(hits) == 1 else None
+        if fn is None:
+            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name} sleep site, found {len(hits)}')
+        if not any(words(q, 1)[0] & 0xfffffc1f in (0x710f9c1f, 0x710fa01f) for q in range(fn[0], hits[0], 4)):
+            raise MatchError(f'ThreadedStreamBuffer {name} sleep missing spin limit check')
+        return fn[0], hits
 
-    # 4. writer going to sleep: spin 999 iterations, then stlr "writer sleeping" (+0xd8) + ldr read_pos (+0x40).
-    fn4_hits = scan_words((0x91036289, 0x889ffd39, 0x91010289, 0xb9400129))
-    fn4_fn = fn_of(fn4_hits[0]) if len(fn4_hits) == 1 else None
-    if fn4_fn is None:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer sleep site, found {len(fn4_hits)}')
-    fn4_s, _ = fn4_fn
-    fn4_at = fn4_hits[0] + 12
-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
-               for q in range(max(fn4_s, fn4_hits[0] - 0x40), fn4_hits[0], 4)):
-        raise MatchError('ThreadedStreamBuffer writer sleep missing spin limit check')
+    def wake(name, stored, loaded):
+        # A side that moved its position checks the other side's flag: two inline checks and one tail check in one function.
+        by_fn = {}
+        for at in direct.get((stored, loaded), []):
+            if (fn := fn_of(at)) is not None:
+                by_fn.setdefault(fn, []).append(at)
+        cands = [(fn[0], sorted(sites + tails)) for fn, sites in by_fn.items()
+                 for tails in [[at for at in tail.get(stored, []) if fn[0] <= at < fn[1]]] if len(sites) == 2 and len(tails) == 1]
+        if len(cands) != 1:
+            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name}, found {len(cands)}')
+        return cands[0]
+
+    def cuts(found, why):
+        start, sites = found
+        out = []
+        for at in sites:
+            ldr = words(at, 1)[0]
+            ldar = 0x88dffc00 | ldr & 0x3ff
+            out.append((at - start, struct.pack('<I', ldr).hex(), struct.pack('<I', ldar).hex(), f'{why[0]}: ldr w{ldr & 31},[x{ldr >> 5 & 31}] → ldar ({why[1]})'))
+        return start, out
 
     return [
-        (fn1_s, [(fn1_at - fn1_s, '080140b9', '08fddf88',
-                  'stream reader going to sleep: ldr w8,[x8] → ldar (write position after the store-release of "reader sleeping")')]),
-        (fn2_s, [(at - fn2_s, '080140b9', '08fddf88',
-                  'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)')
-                 for at in sorted(fn2_sites)]),
-        (fn3_s, [(at - fn3_s, '080140b9', '08fddf88',
-                  'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)')
-                 for at in sorted(fn3_sites)]),
-        (fn4_s, [(fn4_at - fn4_s, '290140b9', '29fddf88',
-                  'stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of "writer sleeping")')]),
+        cuts(sleep('reader', 0x118, 0x80), ('stream reader going to sleep', 'write position after the store-release of "reader sleeping"')),
+        cuts(wake('reader', 0x40, 0xd8), ('stream reader', '"writer sleeping" after the store-release of the read position')),
+        cuts(wake('writer', 0x80, 0x118), ('stream writer', '"reader sleeping" after the store-release of the write position')),
+        cuts(sleep('writer', 0xd8, 0x40), ('stream writer going to sleep', 'read position after the store-release of "writer sleeping"')),
     ]
 
 
@@ -1688,7 +4825,214 @@ def _locate_snowdrop_unused_slot_pool(module):
     return hits
 
 
+_boot_sysload_hold = 'Atelier Lydie & Suelle boot system-load banner deadlock'
+_boot_nop_hex = struct.pack('<I', 0xd503201f).hex()
+
+
+def _locate_boot_sysload_hold(module):
+    """Locate the boot scene's `cbnz wG, ...` that stalls waiting for a 1.0 s banner timer.
+
+    When SaveLoadNX_ExecuteSystemLoad finishes in under one 60 Hz frame on fast storage,
+    the main thread never sees the in-flight status (3) that opens the "Loading System Data"
+    banner; the banner stays closed, its 1.0 s timer never ticks, and state 2 loops forever
+    once system-data-loaded is set. NOPping the `cbnz` lets state 2 close the dialog (only marks it
+    closed when unopened) and advance to state 3 immediately after load completion.
+    """
+    img = module.image
+    fn_of, scan_words = locator_searches(module)
+    matches = []
+
+    for pc in scan_words([0x710f9c1f]):  # cmp w0, #0x3e7
+        bounds = fn_of(pc)
+        if bounds is None or pc + 52 > bounds[1]:
+            continue
+        w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12 = struct.unpack_from('<12I', img, pc + 4)
+        if (w1 & 0xff00001f) != 0x54000001:  # b.ne <still loading>
+            continue
+        if (w2 & 0xffc00000) != 0xbd400000:  # ldr sA, [xB, #timer_off]
+            continue
+        s_a, x_b = w2 & 31, (w2 >> 5) & 31
+        if (w3 & 0xffffffe0) != 0x1e2e1000:  # fmov sC, #1.0
+            continue
+        s_c = w3 & 31
+        if w4 != (0x1e202000 | (s_c << 16) | (s_a << 5)):  # fcmp sA, sC
+            continue
+        if w5 != 0x540000a5:  # b.pl +20 -> state = 3
+            continue
+        if (w6 & 0x9f000000) != 0x90000000:  # adrp xG, ...
+            continue
+        x_g = w6 & 31
+        if (w7 & 0xffc003ff) != (0xf9400000 | (x_g << 5) | x_g):  # ldr xG, [xG, #got_off]
+            continue
+        if w8 != (0x39400000 | (x_g << 5) | x_g):  # ldrb wG, [xG]
+            continue
+        if (w9 & 0xff00001f) != (0x35000000 | x_g):  # cbnz wG, <return>
+            continue
+        if (w10 & 0xffc003ff) != (0xf9400000 | (x_b << 5)):  # ldr x0, [xB, #dialog_off]
+            continue
+        if (w11 & 0xffffffe0) not in (0x320007e0, 0x52800060):  # mov wS, #3
+            continue
+        w_s = w11 & 31
+        if (w12 & 0xffc003ff) != (0xb9000000 | (x_b << 5) | w_s):  # str wS, [xB, #state_off]
+            continue
+        fn_start = bounds[0]
+        cut_off = pc + 36 - fn_start
+        matches.append((fn_start, [(cut_off, struct.pack('<I', w9).hex(), _boot_nop_hex, _boot_sysload_hold)]))
+
+    if len(matches) != 1:
+        raise MatchError(f'expected 1 boot system-load banner wait, found {len(matches)}')
+    return matches[0]
+
+
+_unity_fmod_double_start = 'Unity 6000.0 FMOD OutputAudioStream::init: drop duplicate OutputPolled::start'
+
+
+def _is_x0_reg_setup(w):
+    """True for `mov x0, xR` or `add/sub x0, xR, #imm` with a non-SP source register."""
+    if (w & 0xffe0ffff) == 0xaa0003e0:
+        return ((w >> 16) & 31) != 31
+    if (w & 0xff80001f) in (0x91000000, 0xd1000000):
+        return ((w >> 5) & 31) != 31
+    return False
+
+
+def _locate_unity_fmod_output_stream_double_start(module):
+    """Locate Unity 6000.0's FMOD Switch 2 OutputAudioStream::init premature start sequence.
+
+    Unity 6000.0's built-in FMOD Switch 2 backend calls GetOutputStreamState / StartOutputStream /
+    OutputPolled::start inside OutputAudioStream::init() even though FMOD::SystemI::init() calls
+    OutputAudioStream::startCallback() (which runs the same sequence) right afterward. That spawns
+    two 'FMOD mixer thread's on the same OutputPolled object and shared mix buffer; Horizon masks
+    the race by pinning both equal-priority threads to core 1, whereas concurrent Darwin pthreads
+    race in OutputPolled::mixThread and drop ~50% of 1024-frame blocks in WriteOutputStream.
+    Unity 6000.3 (Harvest Moon: Echoes of Teradea 6000.3.7f1) fixed this upstream by removing the
+    7-instruction premature start block from OutputAudioStream::init().
+    """
+    open_sym = '_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi'
+    state_sym = '_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE'
+    start_sym = '_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE'
+
+    imports = set(module._import_slots().values())
+    if not {open_sym, state_sym, start_sym}.issubset(imports):
+        raise MatchError('not a polling OutputStream binary')
+
+    start_callers = module.callers(start_sym)
+    if len(start_callers) < 2:
+        raise MatchError(f'expected at least 2 StartOutputStream callers, found {len(start_callers)}')
+
+    ws = module.text
+    plt_cache = {}
+
+    def plt_name(target):
+        if target not in plt_cache:
+            plt_cache[target] = module._plt_import(target)
+        return plt_cache[target]
+
+    init_candidates = []
+    cb_targets = set()
+
+    for fn_start, start_offs in start_callers.items():
+        fn_end = module.functions[fn_start]
+        fn_size = fn_end - fn_start
+        fn_i0 = fn_start // 4
+        fn_n = fn_size // 4
+
+        open_offs = []
+        for idx in range(fn_n):
+            w = ws[fn_i0 + idx]
+            if (w & 0xfc000000) == 0x94000000:
+                target = fn_start + idx * 4 + _signed(w & 0x3ffffff, 26) * 4
+                if plt_name(target) == open_sym:
+                    open_offs.append(idx * 4)
+
+        for start_off in start_offs:
+            if start_off < 16:
+                continue
+            k = start_off // 4
+            w_state = ws[fn_i0 + k - 4]
+            if (w_state & 0xfc000000) != 0x94000000:
+                continue
+            state_addr = fn_start + start_off - 16
+            if plt_name(state_addr + _signed(w_state & 0x3ffffff, 26) * 4) != state_sym:
+                continue
+            if ws[fn_i0 + k - 3] != 0x7100041f:  # cmp w0, #1 (Stopped)
+                continue
+            if ws[fn_i0 + k - 2] != 0x54000061:  # b.ne +0xc
+                continue
+            if not _is_x0_reg_setup(ws[fn_i0 + k - 1]):
+                continue
+
+            if any(o < start_off - 16 for o in open_offs):
+                if start_off + 12 >= fn_size:
+                    continue
+                if not _is_x0_reg_setup(ws[fn_i0 + k + 1]):
+                    continue
+                w_poll = ws[fn_i0 + k + 2]
+                if (w_poll & 0xfc000000) != 0x94000000:
+                    continue
+                poll_addr = fn_start + start_off + 8
+                poll_target = poll_addr + _signed(w_poll & 0x3ffffff, 26) * 4
+                if poll_target not in module.functions or plt_name(poll_target) is not None:
+                    continue
+                if ws[fn_i0 + k + 3] != 0x2a1f03e0:  # mov w0, wzr (FMOD_OK)
+                    continue
+                # Reject if any branch outside [state_addr, poll_addr] targets the interior of the 7-word cut.
+                interior = range(state_addr + 4, poll_addr + 4, 4)
+                has_external_entry = False
+                for idx in range(fn_n):
+                    addr = fn_start + idx * 4
+                    if state_addr <= addr <= poll_addr:
+                        continue
+                    rel = _relative(ws[fn_i0 + idx])
+                    if rel is not None and (addr + rel[1]) in interior:
+                        has_external_entry = True
+                        break
+                if has_external_entry:
+                    continue
+                init_candidates.append((fn_start, start_off - 16, poll_target))
+            elif not open_offs:
+                for step in range(1, min(13, fn_n - k)):
+                    w = ws[fn_i0 + k + step]
+                    if (w & 0x7c000000) == 0x14000000:  # b or bl
+                        cb_target = fn_start + (k + step) * 4 + _signed(w & 0x3ffffff, 26) * 4
+                        if cb_target in module.functions and plt_name(cb_target) is None:
+                            cb_targets.add(cb_target)
+                        break
+                    if _relative(w) is not None or w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) or (w & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
+                        break
+
+    matched = [(fn_start, state_off) for fn_start, state_off, poll_target in init_candidates if poll_target in cb_targets]
+    if len(matched) != 1:
+        raise MatchError(f'expected 1 Unity 6000.0 FMOD OutputAudioStream::init double start, found {len(matched)}')
+
+    fn_start, state_off = matched[0]
+    cut_addr = fn_start + state_off
+    # Split at +20 (where the internal `b.ne +0xc` lands) so neither cut has an interior branch target.
+    orig_stream = bytes(module.image[cut_addr:cut_addr + 20]).hex()
+    orig_poll = bytes(module.image[cut_addr + 20:cut_addr + 28]).hex()
+    return fn_start, [
+        (state_off, orig_stream, '1f2003d5' * 5, _unity_fmod_double_start),
+        (state_off + 20, orig_poll, '1f2003d5' * 2, _unity_fmod_double_start),
+    ]
+
+
 MATCH_CUTS = {'main': [
+    # Unity 6000.0's Switch 2 FMOD backend (OutputAudioStream::init) calls GetOutputStreamState / StartOutputStream / OutputPolled::start before returning, and
+    # FMOD::SystemI::init then calls OutputAudioStream::startCallback() which calls OutputPolled::start() a second time on the same OutputPolled object. Both
+    # 'FMOD mixer thread's are pinned to Horizon core 1 at priority 30, so Horizon serializes them; on Darwin pthreads they race in OutputPolled::mixThread,
+    # sharing one mix buffer and dropping ~50% of 1024-frame blocks in WriteOutputStream (constant 46.875 Hz static with 0 underruns; GitHub issue #4617).
+    # NOPping those 7 instructions in OutputAudioStream::init matches Unity 6000.3.7f1's upstream fix (Harvest Moon: Echoes of Teradea).
+    # Checked: Dave the Diver Switch 2 v1.0.5.1111 (Unity 6000.0.52f1, main+0x1e1a4ec) and Overcooked 2 Switch 2 1.0.19 (Unity 6000.0.46f1, main+0x234502c);
+    # Harvest Moon: Echoes of Teradea 1.1.0 (Unity 6000.3.7f1) has no premature start in init and is cleanly skipped.
+    {'name': _unity_fmod_double_start, 'locate': _locate_unity_fmod_output_stream_double_start},
+
+    # Gust's Atelier Lydie & Suelle boot scene (original and DX) stalls in state 2 waiting on the 1.0 s "Loading System Data" banner timer when SaveLoadNX_ExecuteSystemLoad
+    # finishes reading SYSTEM_DATA in under one 60 Hz frame on fast storage so the banner never opens. NOPping the timer-wait cbnz lets state 2 run dialog->Close() (a no-op
+    # when unopened) and advance to state 3.
+    # Checked: Atelier Lydie & Suelle DX 1.0.0 (main+0x132620) and 1.0.3 (main+0x1329b0; 5/5 Mac boots), original 1.0.0 (main+0x115fb0) and 1.0.7 (main+0x121840; 6/6 Mac boots);
+    # no match on Atelier Ryza, Atelier Ryza 2, Atelier Lulua, or Layton's Mystery Journey.
+    {'name': _boot_sysload_hold, 'locate': _locate_boot_sysload_hold},
+
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
     # sleeping on its semaphore; a writer stores the write position with a store-release and then checks that flag. The mirror pair: a writer short of space sets "writer sleeping"
@@ -1700,6 +5044,9 @@ MATCH_CUTS = {'main': [
     # the store: 14 of 14 runs booted and kept presenting (the game's note). The cause is in the engine's code, which the rewriter changes deliberately.
     # Checked 2026-11-09: FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition 1.0.3 (Unity 2018.4.2f1) and 1.0.0, and Raging Loop 1.0.0 (Unity 2018.3.10f1).
     # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1) and Thronebreaker 1.0.2 (Unity 2018.4.2f1).
+    # Checked 2026-12-23: Katamari Damacy REROLL 1.2 (Unity 2018.1.2f1): the same four functions with other registers, the two stack slots swapped and a spin limit of 1,000; without
+    # the load-acquires it stopped before its first frame in 3 of 6 starts on an M2 Max, with them it started 4 of 4 times. The same rule finds all eight loads in R-Type Dimensions EX 1.2.0
+    # (Unity 2018.1.9f1) and Bad North 2.00 (Unity 2018.4.0f1), which the earlier instruction words missed too; those two were not seen to stop.
     # Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES, RS3) and Ori 1.2.1 have other code there, cleanly skipped (MatchError).
     {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases',
      'locate': locate_unity_2018_threaded_stream_buffer},
@@ -1711,6 +5058,12 @@ MATCH_CUTS = {'main': [
     # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
     # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
     # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
+    # Motor / id Tech 7+ on Switch 2 ("Kiwi") ships pre-baked compressed NVIDIA hardware BVH BLASes (r_accelerationStructureEnableOfflineKiwi=1),
+    # decompressed on CPU and relocated via nvnCommandBufferRelocateAccelerationStructure. Opaque NVIDIA BVH blobs cannot run on Apple Silicon Metal GPUs;
+    # forcing the CVar's GetBool() readers to 0 falls back to the engine's own runtime nvnCommandBufferBuildAccelerationStructures path from model geometry.
+    {'name': 'Motor/id Tech offline NVIDIA BLAS disable (build Metal BLASes at runtime)',
+     'locate': _locate_idtech_offline_blas},
+
     {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region',
      'alias_only': True,
      'locate': _locate_redengine_va_reserve},
@@ -2316,6 +5669,257 @@ def anvil_indirect_count_barrier(ctx):
     ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
     ctx.emit(nso_asm.BR(30))
     ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
+
+
+# Snowdrop's Gfx_Histogram::Compute dispatches histogram_compute_clear.mshader (1x1x1)
+# to zero its 4 KB R32F/R32UI ComputeBuffer (1,024 luminance bins) with barrierAfter=0,
+# then immediately dispatches histogram_compute.mshader to atomically accumulate into the
+# same buffer with no nvnCommandBufferBarrier in between. Under Metal 4's concurrent
+# compute encoder (DM_NVN_DISPATCH_BARRIER=game), a late clear erases histogram counts
+# and drives CPU auto-exposure to max whiteout (GitHub issue #3659).
+def _locate_snowdrop_histogram_clear_barrier(module):
+    """Locate Snowdrop's Gfx_Histogram clear->fill dispatch pair and NVN barrier GOT structurally."""
+    img, text, text_end = module.image, module.text, module.text_end
+    syms = (
+        b'shaders/modules/graphics/postfx/hdr/histogram_compute_clear.mshader',
+        b'shaders/modules/graphics/postfx/hdr/histogram_compute.mshader',
+        b'Gfx_Histogram/ComputeBuffer',
+        b'Gfx_Histogram/Staging',
+        b'nvnCommandBufferBarrier',
+        b'nvnCommandBufferDispatchCompute',
+    )
+    pos_map = {}
+    for sym in syms:
+        needle = sym + b'\x00'
+        pos = img.find(needle, text_end)
+        if pos < 0 or img.find(needle, pos + 1) >= 0:
+            raise MatchError(f'Snowdrop: expected unique {sym.decode()} string')
+        pos_map[sym] = pos
+
+    # Single scan over .text for adrp + add references to all six strings.
+    pg_to_targets = {}
+    for sym, pos in pos_map.items():
+        pg_to_targets.setdefault(pos & ~0xfff, []).append((sym, pos & 0xfff))
+    refs = {sym: [] for sym in syms}
+    for i, w in enumerate(text):
+        p = adrp(w, 4 * i)
+        if p is None:
+            continue
+        rd, pg = p
+        tlist = pg_to_targets.get(pg)
+        if not tlist:
+            continue
+        for j in range(i + 1, min(len(text), i + 8)):
+            u = text[j]
+            if (u & 0xffc00000) == 0x91000000 and ((u >> 5) & 31) == rd:
+                lo = (u >> 10) & 0xfff
+                for sym, tlo in tlist:
+                    if lo == tlo:
+                        refs[sym].append(4 * i)
+                if (u & 31) == rd:
+                    break
+            elif ((u & 0x9f00001f) == (0x90000000 | rd)
+                  or (u & 0xfc000000) == 0x94000000
+                  or (u & 0xfffffc1f) == 0xd63f0000):
+                break
+    for sym in syms:
+        if len(refs[sym]) != 1:
+            raise MatchError(f'Snowdrop: expected 1 reference to {sym.decode()}, found {len(refs[sym])}')
+
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        pos = bisect.bisect_right(starts, addr) - 1
+        if pos >= 0 and starts[pos] <= addr < module.functions[starts[pos]]:
+            return starts[pos]
+        return None
+
+    def nvn_got_from_ref(ref_pc, sym):
+        ri = ref_pc // 4
+        call_i = next((j for j in range(ri + 1, min(len(text) - 2, ri + 10))
+                       if (text[j] & 0xfc000000) == 0x94000000 or (text[j] & 0xfffffc1f) == 0xd63f0000), None)
+        if call_i is None:
+            raise MatchError(f'Snowdrop: no GetProcAddress call after {sym.decode()}')
+        stores = []
+        for j in range(call_i + 1, min(len(text) - 2, call_i + 10)):
+            if (text[j] & 0xfc000000) == 0x94000000 or (text[j] & 0xfffffc1f) == 0xd63f0000:
+                break
+            p = adrp(text[j], 4 * j)
+            if p is None:
+                continue
+            rd, page = p
+            u1, u2 = text[j + 1], text[j + 2]
+            if (u1 & 0xffc00000) == 0xf9400000 and ((u1 >> 5) & 31) == rd:
+                rptr = u1 & 31
+                got = page + ((u1 >> 10) & 0xfff) * 8
+                if (u2 & 0xfffffc1f) == 0xf9000000 and ((u2 >> 5) & 31) == rptr:  # str x0, [xPtr]
+                    stores.append(got)
+        if len(stores) != 1:
+            raise MatchError(f'Snowdrop: expected 1 GOT store for {sym.decode()}, found {len(stores)}')
+        return stores[0]
+
+    bar_got = nvn_got_from_ref(refs[b'nvnCommandBufferBarrier'][0], b'nvnCommandBufferBarrier')
+    disp_got = nvn_got_from_ref(refs[b'nvnCommandBufferDispatchCompute'][0], b'nvnCommandBufferDispatchCompute')
+    if bar_got % 8 != 0:
+        raise MatchError('Snowdrop: unaligned nvnCommandBufferBarrier GOT slot')
+
+    # Derive the NVNcommandBuffer offset inside Snowdrop's command context from the unique DispatchCompute wrapper.
+    disp_init_fn = fn_of(refs[b'nvnCommandBufferDispatchCompute'][0])
+    disp_pg, disp_lo = disp_got & ~0xfff, (disp_got & 0xfff) // 8
+    disp_fns = set()
+    for i, w in enumerate(text):
+        p = adrp(w, 4 * i)
+        if p is None or p[1] != disp_pg or i + 1 >= len(text):
+            continue
+        u = text[i + 1]
+        if (u & 0xffc00000) == 0xf9400000 and ((u >> 5) & 31) == p[0] and ((u >> 10) & 0xfff) == disp_lo:
+            f = fn_of(4 * i)
+            if f is not None and f != disp_init_fn:
+                disp_fns.add(f)
+    if len(disp_fns) != 1:
+        raise MatchError(f'Snowdrop: expected 1 DispatchCompute wrapper, found {len(disp_fns)}')
+    df = Function(module, next(iter(disp_fns)), [])
+    cbuf_offs = []
+    for k, u in enumerate(df.words[:12]):
+        if (u & 0xff800000) == 0x52800000:  # movz wR, #imm16
+            r = u & 31
+            imm = (u >> 5) & 0xffff
+            for kk in range(k + 1, min(len(df.words), k + 5)):
+                v = df.words[kk]
+                if (v & 0xffffffe0) == (0x8b000000 | (r << 16)):  # add xD, x0, xR
+                    cbuf_offs.append(imm)
+    if len(cbuf_offs) != 1 or not (0 <= cbuf_offs[0] < 0x10000):
+        raise MatchError(f'Snowdrop: expected 1 NVNcommandBuffer offset in DispatchCompute wrapper, found {cbuf_offs}')
+    cbuf_off = cbuf_offs[0]
+
+    # Resolve Gfx_Histogram::ComputeShared shader and buffer field offsets from its initializer.
+    clr_ref = refs[b'shaders/modules/graphics/postfx/hdr/histogram_compute_clear.mshader'][0]
+    fil_ref = refs[b'shaders/modules/graphics/postfx/hdr/histogram_compute.mshader'][0]
+    buf_ref = refs[b'Gfx_Histogram/ComputeBuffer'][0]
+    init_fn = fn_of(clr_ref)
+    if init_fn is None or fn_of(fil_ref) != init_fn or fn_of(buf_ref) != init_fn:
+        raise MatchError('Snowdrop: Gfx_Histogram::ComputeShared strings not in one function')
+    ifn = Function(module, init_fn, [])
+
+    def find_store_off(ref_pc, base_reg=None):
+        start_k = (ref_pc - init_fn) // 4
+        for k in range(start_k, min(len(ifn.words), start_k + 45)):
+            u = ifn.words[k]
+            if (u & 0xffc0001f) == 0xf9000000:  # str x0, [xN, #off]
+                rn = (u >> 5) & 31
+                if 19 <= rn <= 28 and (base_reg is None or rn == base_reg):
+                    return rn, ((u >> 10) & 0xfff) * 8
+        raise MatchError(f'Snowdrop: field store not found after {ref_pc:#x}')
+
+    base_reg, clear_sh_off = find_store_off(clr_ref)
+    _, fill_sh_off = find_store_off(fil_ref, base_reg)
+    _, buf_off = find_store_off(buf_ref, base_reg)
+
+    # Locate the clear->fill dispatch pair in Gfx_Histogram::Compute (anchored by Gfx_Histogram/Staging).
+    stg_ref = refs[b'Gfx_Histogram/Staging'][0]
+    comp_fn = fn_of(stg_ref)
+    if comp_fn is None:
+        raise MatchError('Snowdrop: Gfx_Histogram/Staging outside unwind function')
+    cfn = Function(module, comp_fn, [])
+    stg_k = (stg_ref - comp_fn) // 4
+    bar_pg = bar_got & ~0xfff
+    hits = []
+    for k in range(stg_k):
+        u = cfn.words[k]
+        if (u & 0xfffffc1f) != (0xf9400001 | ((clear_sh_off // 8) << 10)):  # ldr x1, [xS, #clear_sh_off]
+            continue
+        blrs = [j for j in range(k + 1, min(stg_k, k + 16)) if (cfn.words[j] & 0xfffffc1f) == 0xd63f0000]
+        if len(blrs) < 2:
+            continue
+        set1, disp1 = blrs[0], blrs[1]
+        win1 = cfn.words[set1 + 1:disp1]
+        # Verify DispatchCompute(ctx, 1, 1, 1, barrier=0).
+        if not (any(w in (0x52800021, 0x320003e1) for w in win1)
+                and any(w in (0x52800022, 0x320003e2) for w in win1)
+                and any(w in (0x52800023, 0x320003e3) for w in win1)
+                and any(w in (0x2a1f03e4, 0xaa1f03e4, 0x52800004) for w in win1)):
+            continue
+        ctx_moves = [(w >> 16) & 31 for w in win1 if (w & 0xffe0ffff) == 0xaa0003e0 and 19 <= ((w >> 16) & 31) <= 28]
+        if len(ctx_moves) != 1:
+            continue
+        ctx_reg = ctx_moves[0]
+        disp_reg = (cfn.words[disp1] >> 5) & 31
+        if disp_reg in (0, 1, 2, 3, 4) or disp_reg >= 16:
+            continue
+        vt_loads = [((w >> 10) & 0xfff) * 8 for w in win1 if (w & 0xffc0001f) == (0xf9400000 | disp_reg)]
+        if not vt_loads:
+            continue
+        disp_vt_off = vt_loads[-1]
+        # Verify post-call instruction does not read trampoline scratch (x0/w0, x1/w1, x8/w8).
+        if disp1 + 1 >= stg_k:
+            continue
+        post_w = cfn.words[disp1 + 1]
+        if (post_w & 0x7e00001f) in (0x34000000, 0x36000000):  # cbz/cbnz/tbz/tbnz x0/w0
+            continue
+        md = getattr(module, 'md', None)
+        if md is not None:
+            post_ins = list(md.disasm(struct.pack('<I', post_w), comp_fn + 4 * (disp1 + 1)))
+            if len(post_ins) != 1:
+                continue
+            post_rd = {post_ins[0].reg_name(r) for r in post_ins[0].regs_access()[0]}
+            if post_rd & {'x0', 'w0', 'x1', 'w1', 'x8', 'w8'}:
+                continue
+        # Verify the immediately following bind of ComputeBuffer + fill shader + DispatchCompute with no barrier between.
+        sub = cfn.words[disp1 + 1:min(stg_k, disp1 + 26)]
+        has_buf = any((w & 0xfffffc1f) == (0xf9400002 | ((buf_off // 8) << 10)) for w in sub)
+        has_fil = any((w & 0xfffffc1f) == (0xf9400001 | ((fill_sh_off // 8) << 10)) for w in sub)
+        sub_blrs = [j for j, w in enumerate(sub) if (w & 0xfffffc1f) == 0xd63f0000]
+        if not (has_buf and has_fil and len(sub_blrs) >= 2):
+            continue
+        fill_disp_k = disp1 + 1 + sub_blrs[1]
+        win2 = cfn.words[disp1 + 1 + sub_blrs[0] + 1:fill_disp_k]
+        fill_disp_reg = (cfn.words[fill_disp_k] >> 5) & 31
+        same_vt = any((w & 0xffc0001f) == (0xf9400000 | fill_disp_reg) and ((w >> 10) & 0xfff) * 8 == disp_vt_off for w in win2)
+        same_ctx = (0xaa0003e0 | (ctx_reg << 16)) in win2
+        if not (same_vt and same_ctx):
+            continue
+        if any((adrp(cfn.words[j], comp_fn + 4 * j) or (None, None))[1] == bar_pg for j in range(disp1 + 1, fill_disp_k)):
+            continue
+        hits.append((
+            comp_fn,
+            {
+                'clear_call': 4 * disp1,
+                'fill_call': 4 * fill_disp_k,
+                'ctx_reg': ctx_reg,
+                'disp_reg': disp_reg,
+                'fill_disp_reg': fill_disp_reg,
+                'cbuf_off': cbuf_off,
+                'bar_got': bar_got - comp_fn,
+            },
+        ))
+    if len(hits) != 1:
+        raise MatchError(f'Snowdrop: expected 1 Gfx_Histogram clear->fill site, found {len(hits)}')
+    return hits[0]
+
+
+def snowdrop_histogram_clear_barrier(ctx):
+    f = ctx.found
+    clear_call = ctx.base + f['clear_call']
+    fill_call = ctx.base + f['fill_call']
+    ctx_reg, disp_reg, fill_disp_reg = f['ctx_reg'], f['disp_reg'], f['fill_disp_reg']
+    cbuf_off = f['cbuf_off']
+    bar_got = ctx.base + f['bar_got']
+    ctx.site(clear_call, nso_asm.BLR(disp_reg).to_bytes(4, 'little').hex())
+    ctx.site(fill_call, nso_asm.BLR(fill_disp_reg).to_bytes(4, 'little').hex())
+    entry = ctx.here()
+    ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
+    ctx.emit(nso_asm.BLR(disp_reg))
+    ctx.emit(0x52800008 | (cbuf_off << 5))  # movz w8, #cbuf_off
+    ctx.emit(nso_asm.ADDR(0, ctx_reg, 8))   # add x0, x<ctx_reg>, x8 (&cmdContext->nvnCmdBuf)
+    ctx.emit(0x52800621)                    # movz w1, #0x31 (ORDER_PRIMITIVES | INVALIDATE_TEXTURE | INVALIDATE_SHADER)
+    ctx.emit(nso_asm.ADRP(8, ctx.here(), bar_got))
+    ctx.emit(nso_asm.LDRX(8, 8, (bar_got & 0xfff) // 8))
+    ctx.emit(nso_asm.LDRX(8, 8))
+    ctx.emit(nso_asm.BLR(8))
+    ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
+    ctx.emit(nso_asm.BR(30))
+    ctx.put(clear_call, [nso_asm.BL(clear_call, entry)],
+            'Snowdrop histogram: wait for luminance histogram clear before dispatching atomic fill')
 
 
 def _locate_saber_visibility_barrier(module):
@@ -3538,6 +7142,303 @@ def ktgl_batch_inflate_tasks(ctx):
     ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
 
 
+_ktgl_read_ahead_reserve = 0x1000000  # up to 16 MiB (capped at heap total / 3) left free for texture upload buffers
+_ktgl_upload_retry_tries = 1000       # retry transient upload-buffer OOM every 1 ms up to 1 s before returning NULL
+
+
+def _locate_ktgl_kids_read_ahead(module):
+    """Locate KIDS resource scheduler's async read-ahead buffer allocation structurally."""
+    ws = module.text
+    fn_of, _ = locator_searches(module)
+    hits = []
+    seen_fns = set()
+
+    for idx_abs, w in enumerate(ws):
+        # Bit-26+ flag test guarding async read-ahead: `lsr wD, wN, #0x1a` or `tst wN, #0xfc000000`.
+        if (w & 0xfffffc00) != 0x531a7c00 and (w & 0xfffffc1f) != 0x7206141f:
+            continue
+        bounds = fn_of(idx_abs * 4)
+        if bounds is None:
+            continue
+        fn_s, fn_e = bounds
+        if fn_s in seen_fns:
+            continue
+        fws = ws[fn_s // 4:fn_e // 4]
+        i0 = idx_abs - fn_s // 4
+        if i0 + 18 >= len(fws):
+            continue
+
+        # Must branch out on flag != 0 within 4 instructions (`cbnz wD` or `tbnz wD, #0`).
+        branch_k = None
+        for k in range(i0 + 1, min(len(fws), i0 + 5)):
+            uk = fws[k]
+            if (uk & 0xff000000) == 0x35000000 or (uk & 0xfff80000) == 0x37000000:
+                branch_k = k
+                break
+        if branch_k is None:
+            continue
+
+        # Adjacent 4-byte atomic fields on the scheduler object: in-flight count (+off) and limit (+off+4).
+        adds = []
+        for k in range(branch_k + 1, min(len(fws), branch_k + 15)):
+            uk = fws[k]
+            if (uk & 0xffc00000) == 0x91000000:
+                rd, rn, imm = uk & 31, (uk >> 5) & 31, (uk >> 10) & 0xfff
+                if rd != 31 and rn != 31 and imm >= 0x40:
+                    adds.append((k, rd, rn, imm))
+        pair = None
+        for a_i, (ka, ra, base_a, off_a) in enumerate(adds):
+            for kb, rb, base_b, off_b in adds[a_i + 1:]:
+                if base_a == base_b and off_b == off_a + 4 and ra != rb:
+                    pair = (ka, ra, kb, rb)
+                    break
+            if pair:
+                break
+        if pair is None:
+            continue
+        ka, r_cnt, kb, r_lim = pair
+
+        # Atomic increment of [r_cnt] and atomic load of [r_lim] (LL/SC on Switch 1, LSE on Switch 2).
+        seg_atom = fws[ka + 1:min(len(fws), kb + 14)]
+        has_inc_llsc = (
+            any((u & 0xffffffe0) == (0x885ffc00 | (r_cnt << 5)) for u in seg_atom)
+            and any((u & 0xffe0ffe0) == (0x8800fc00 | (r_cnt << 5)) for u in seg_atom)
+        )
+        has_inc_lse = any((u & 0xffe0ffe0) == (0xb8e00000 | (r_cnt << 5)) for u in seg_atom)
+        has_lim_llsc = any((u & 0xffffffe0) == (0x885ffc00 | (r_lim << 5)) for u in seg_atom)
+        has_lim_lse = any((u & 0xffe0ffe0) == (0x88e0fc00 | (r_lim << 5)) for u in seg_atom)
+        if not ((has_inc_llsc or has_inc_lse) and (has_lim_llsc or has_lim_lse)):
+            continue
+
+        # Limit comparison `cmp w*, w*` + `b.gt` / `b.le`.
+        cmp_k = None
+        for k in range(kb + 1, min(len(fws) - 1, kb + 16)):
+            u = fws[k]
+            if (u & 0xffe0fc1f) == 0x6b00001f and (fws[k + 1] & 0xff00001f) in (0x5400000c, 0x5400000d):
+                cmp_k = k
+                break
+        if cmp_k is None:
+            continue
+
+        # Read-ahead buffer allocation: `ldr xV, [x0]` ... `ldr xF, [xV, #0x30]` ... `blr xF; cbz x0, dec_tgt`.
+        alloc_k = alloc_reg = dec_idx = None
+        for k in range(cmp_k + 2, min(len(fws) - 2, cmp_k + 32)):
+            uk = fws[k]
+            if (uk & 0xfffffc00) != 0xf9401800:
+                continue
+            r_fn, r_vt = uk & 31, (uk >> 5) & 31
+            if r_fn in (0, 1, 2, 31):
+                continue
+            if not any(fws[j] == (0xf9400000 | r_vt) for j in range(max(cmp_k + 2, k - 8), k)):
+                continue
+            for b_k in range(k + 1, min(len(fws) - 1, k + 3)):
+                if fws[b_k] == (0xd63f0000 | (r_fn << 5)):
+                    w_cbz = fws[b_k + 1]
+                    if (w_cbz & 0xff00001f) == 0xb4000000:
+                        tgt = b_k + 1 + _signed((w_cbz >> 5) & 0x7ffff, 19)
+                        if 0 <= tgt < len(fws):
+                            alloc_k, alloc_reg, dec_idx = b_k, r_fn, tgt
+                    break
+            if alloc_k is not None:
+                break
+        if alloc_k is None or alloc_reg is None or dec_idx is None:
+            continue
+
+        # Failure path at dec_idx atomically decrements [r_cnt] before taking the direct-read fallback.
+        dec_seg = fws[dec_idx:min(len(fws), dec_idx + 8)]
+        has_dec_llsc = (
+            any((u & 0xffffffe0) == (0x885ffc00 | (r_cnt << 5)) for u in dec_seg)
+            and any((u & 0xfffffc00) == 0x51000400 for u in dec_seg)
+        )
+        has_dec_lse = any((u & 0xffe0ffe0) == (0xb8e00000 | (r_cnt << 5)) for u in dec_seg)
+        if not (has_dec_llsc or has_dec_lse):
+            continue
+
+        seen_fns.add(fn_s)
+        hits.append((fn_s, {'call_off': alloc_k * 4, 'alloc_reg': alloc_reg}))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 KIDS read-ahead buffer allocation, found {len(hits)}')
+    return hits[0]
+
+
+# Koei Tecmo's KIDS resource scheduler reads compressed files ahead into a KTGL heap
+# with no file-count cap in titles like Age of Calamity (limit = 2^31 - 1). On fast
+# host storage, read-ahead fills a shared graphics heap faster than KIDSTaskScheduler
+# workers unpack textures, leaving no room for KTGL's temporary upload buffers; texture
+# creation then fails without re-queuing and BackReadThread waits forever (#4663).
+# Query the KTGL allocator's read-only GetTotalSize (+0x28) and GetMaxAllocatableSize
+# (+0x10) before allocating and return NULL (taking KIDS's built-in direct-read path)
+# when less than min(16 MiB, total / 3) contiguous room would remain.
+def ktgl_kids_read_ahead_reserve(ctx):
+    f = getattr(ctx, 'found', None) or {'call_off': 0x26c, 'alloc_reg': 8}
+    alloc_reg = f['alloc_reg']
+    call = ctx.base + f['call_off']
+    orig_blr = 0xd63f0000 | (alloc_reg << 5)
+    ctx.site(call, struct.pack('<I', orig_blr).hex())
+
+    here, emit = ctx.here, ctx.emit
+    start = here()
+    for w in (
+        0xa9bc7bfd,                           # stp x29, x30, [sp, #-0x40]!
+        0x910003fd,                           # mov x29, sp
+        0xa90107e0,                           # stp x0, x1, [sp, #0x10]      heap, size
+        0xa90203e2 | (alloc_reg << 10),       # stp x2, xAlloc, [sp, #0x20]  &param, Allocate
+        0xf9400008,                           # ldr x8, [x0]                 vtable
+        0xf9401508,                           # ldr x8, [x8, #0x28]          heap->GetTotalSize
+        0xd63f0100,                           # blr x8
+        0xb4000000 | (17 << 5),               # cbz x0, do_alloc (+17)       unbounded/0 total: skip check
+        0x52800069,                           # mov w9, #3
+        0x9ac90809,                           # udiv x9, x0, x9              total / 3
+        0xd2a0000a | ((_ktgl_read_ahead_reserve >> 16) << 5),  # movz x10, #0x100, lsl #16 (16 MiB)
+        0xeb0a013f,                           # cmp x9, x10
+        0x9a898149,                           # csel x9, x10, x9, hi         reserve = min(total / 3, 16 MiB)
+        0xf9400fea,                           # ldr x10, [sp, #0x18]         size
+        0xab09014a,                           # adds x10, x10, x9            need = size + reserve
+        0x54000002 | (14 << 5),               # b.cs ret_null (+14)          overflow -> no room
+        0xf9001bea,                           # str x10, [sp, #0x30]         save need
+        0xf9400be0,                           # ldr x0, [sp, #0x10]          heap
+        0xf9400008,                           # ldr x8, [x0]                 vtable
+        0xf9400908,                           # ldr x8, [x8, #0x10]          heap->GetMaxAllocatableSize
+        0xd63f0100,                           # blr x8
+        0xf9401be9,                           # ldr x9, [sp, #0x30]          need
+        0xeb09001f,                           # cmp x0, x9
+        0x54000003 | (6 << 5),                # b.lo ret_null (+6)           max_free < size + reserve
+        # do_alloc:
+        0xa94107e0,                           # ldp x0, x1, [sp, #0x10]      heap, size
+        0xa94223e2,                           # ldp x2, x8, [sp, #0x20]      &param, Allocate
+        0xd63f0100,                           # blr x8
+        0xa8c47bfd,                           # ldp x29, x30, [sp], #0x40
+        0xd65f03c0,                           # ret
+        # ret_null:
+        0xaa1f03e0,                           # mov x0, xzr
+        0xa8c47bfd,                           # ldp x29, x30, [sp], #0x40
+        0xd65f03c0,                           # ret
+    ):
+        emit(w)
+    ctx.put(call, [nso_asm.BL(call, start)],
+            f'KIDS read-ahead: leave up to {_ktgl_read_ahead_reserve >> 20} MiB (total / 3) contiguous room in heap')
+
+
+def _locate_ktgl_upload_buffer(module):
+    """Locate KTGL's NVN texture upload buffer allocator (size + 0x1c8) and nn::os::SleepThread PLT structurally."""
+    ws = module.text
+    fn_of, _ = locator_searches(module)
+    hits = []
+    seen_fns = set()
+
+    for idx_abs, w in enumerate(ws):
+        # `add x1, xN, #0x1c8` computes the allocation size argument for the NVN upload buffer + header.
+        if (w & 0xfffffc1f) != 0x91072001:
+            continue
+        bounds = fn_of(idx_abs * 4)
+        if bounds is None:
+            continue
+        fn_s, fn_e = bounds
+        if fn_s in seen_fns or not (0x100 <= fn_e - fn_s <= 0x480):
+            continue
+        fws = ws[fn_s // 4:fn_e // 4]
+        i0 = idx_abs - fn_s // 4
+
+        # AllocParam on stack (`mov w*, #5`, `mov x2, sp`) right before the allocation.
+        pre = fws[max(0, i0 - 16):i0]
+        if not (0x910003e2 in pre and any((u & 0xffffffe0) == 0x528000a0 for u in pre)):
+            continue
+
+        # Virtual `heap->Allocate` (vtable +0x30) call followed by `cbz x0, fail`.
+        alloc_k = alloc_reg = None
+        for b_k in range(i0 + 1, min(len(fws) - 2, i0 + 6)):
+            ub = fws[b_k]
+            if (ub & 0xfffffc1f) == 0xd63f0000:
+                r_fn = (ub >> 5) & 31
+                if r_fn in (0, 1, 2, 31):
+                    continue
+                if any((u & 0xfffffc1f) == (0xf9401800 | r_fn) for u in fws[max(0, b_k - 6):b_k]):
+                    for c_k in range(b_k + 1, min(len(fws), b_k + 3)):
+                        if (fws[c_k] & 0xff00001f) == 0xb4000000:
+                            alloc_k, alloc_reg = b_k, r_fn
+                            break
+                break
+        if alloc_k is None or alloc_reg is None:
+            continue
+
+        # Post-call NVN upload buffer initialization: `#0x1c7` alignment rounding and `#0x22` pool flags.
+        post = fws[alloc_k + 1:]
+        has_1c7 = any((u & 0xffc00000) == 0x91000000 and ((u >> 10) & 0xfff) == 0x1c7 for u in post[:24])
+        has_22 = any((u & 0xffffffe0) == 0x52800440 for u in post)
+        if not (has_1c7 and has_22):
+            continue
+
+        seen_fns.add(fn_s)
+        hits.append((fn_s, {'call_off': alloc_k * 4, 'alloc_reg': alloc_reg}))
+
+    if len(hits) != 1:
+        raise MatchError(f'expected 1 KTGL upload buffer allocation, found {len(hits)}')
+
+    sleeps = set()
+    for fn, sites in module.callers('_ZN2nn2os11SleepThreadENS_8TimeSpanE').items():
+        for off in sites:
+            uw = ws[(fn + off) // 4]
+            if (uw & 0xfc000000) == 0x94000000:
+                sleeps.add(fn + off + _signed(uw & 0x3ffffff, 26) * 4)
+    if len(sleeps) != 1:
+        raise MatchError(f'expected 1 nn::os::SleepThread PLT stub, found {len(sleeps)}')
+
+    fn_s, found = hits[0]
+    return fn_s, found, {'SleepThread': sleeps.pop()}
+
+
+# Defensive second line for #4663: if multiple KIDSTaskScheduler workers concurrently
+# allocate large NVN texture upload buffers and transiently exhaust the graphics heap,
+# KTGL's failure exit silently drops the texture without re-queuing it. Intercept the
+# `blr xAlloc` call site so the exact caller arguments (including stack AllocParam) are
+# preserved with zero register-liveness assumptions, retrying every 1 ms up to 1,000
+# times on the cold NULL path before returning NULL to the original failure branch.
+def ktgl_upload_buffer_retry(ctx):
+    sleep = ctx.others.get('SleepThread')
+    if sleep is None:
+        return
+    f = getattr(ctx, 'found', None) or {'call_off': 0x118, 'alloc_reg': 8}
+    alloc_reg = f['alloc_reg']
+    call = ctx.base + f['call_off']
+    orig_blr = 0xd63f0000 | (alloc_reg << 5)
+    ctx.site(call, struct.pack('<I', orig_blr).hex())
+
+    here, emit = ctx.here, ctx.emit
+    start = here()
+    for w in (
+        0xa9bc7bfd,                           # stp x29, x30, [sp, #-0x40]!
+        0x910003fd,                           # mov x29, sp
+        0xa90107e0,                           # stp x0, x1, [sp, #0x10]      heap, size
+        0xa90203e2 | (alloc_reg << 10),       # stp x2, xAlloc, [sp, #0x20]  &param, Allocate
+        orig_blr,                             # blr xAlloc                   fast path
+        0xb5000000 | (14 << 5),               # cbnz x0, out (+14)
+        0x52800008 | (_ktgl_upload_retry_tries << 5),  # mov w8, #1000
+        0xb90033e8,                           # str w8, [sp, #0x30]
+    ):
+        emit(w)
+    loop = here()
+    emit(0x52884800)                          # mov w0, #0x4240
+    emit(0x72a001e0)                          # movk w0, #0xf, lsl #16       1,000,000 ns (1 ms)
+    emit(nso_asm.BL(here(), sleep))           # bl nn::os::SleepThread
+    for w in (
+        0xa94107e0,                           # ldp x0, x1, [sp, #0x10]
+        0xa94223e2,                           # ldp x2, x8, [sp, #0x20]
+        0xd63f0100,                           # blr x8
+        0xb5000000 | (5 << 5),                # cbnz x0, out (+5)
+        0xb94033e8,                           # ldr w8, [sp, #0x30]
+        0x71000508,                           # subs w8, w8, #1
+        0xb90033e8,                           # str w8, [sp, #0x30]
+    ):
+        emit(w)
+    emit(0x54000001 | (((loop - here()) // 4 & 0x7ffff) << 5))  # b.ne loop
+    # out:
+    emit(0xa8c47bfd)                          # ldp x29, x30, [sp], #0x40
+    emit(0xd65f03c0)                          # ret
+    ctx.put(call, [nso_asm.BL(call, start)],
+            f'KTGL texture upload buffer: retry NULL allocation every 1 ms up to {_ktgl_upload_retry_tries} times')
+
+
 def _locate_gsys_model_cmd_pool(module):
     """Locate gsys::ModelResource::create's command-pool allocation and agl::GPUMemMgr::alloc structurally."""
     ws = module.text
@@ -4519,6 +8420,28 @@ MATCH_STUBS = {'main': [
      'reviewed': [
          {'cap_off': 0x84, 'loop_off': 0x140, 'next_off': 0x2a0, 'r_chunks': 26, 'r_rem': 24, 'r_total': 23, 'r_done': 19, 'loop_word': '981a60f9'},  # Hyrule Warriors: Age of Imprisonment v0 / v196608
      ]},
+    {'name': 'KIDS resource scheduler read-ahead heap reserve',
+     'anchor': 'KIDSResourceScheduler async read-ahead atomic limit check and heap->Allocate(vtable +0x30)',
+     'locate': _locate_ktgl_kids_read_ahead,
+     'stub': ktgl_kids_read_ahead_reserve,
+     'reviewed': [
+         {'call_off': 0x26c, 'alloc_reg': 8},  # Hyrule Warriors: Age of Calamity 1.4.1 (v458752)
+         {'call_off': 0x168, 'alloc_reg': 8},  # Atelier Yumia v0 / v327680
+         {'call_off': 0x164, 'alloc_reg': 8},  # DYNASTY WARRIORS: ORIGINS v0
+         {'call_off': 0x144, 'alloc_reg': 8},  # Wo Long: Fallen Dynasty Complete Edition v0
+     ]},
+    {'name': 'KTGL texture upload buffer OOM retry',
+     'anchor': 'KTGL NVN upload buffer allocation (size + 0x1c8, pool flags 0x22) and nn::os::SleepThread PLT',
+     'locate': _locate_ktgl_upload_buffer,
+     'others': ('SleepThread',),
+     'stub': ktgl_upload_buffer_retry,
+     'reviewed': [
+         {'call_off': 0x118, 'alloc_reg': 8},  # Hyrule Warriors: Age of Calamity 1.4.1 (v458752)
+         {'call_off': 0xac, 'alloc_reg': 8},   # Atelier Lydie & Suelle DX v0 / v196608
+         {'call_off': 0xb8, 'alloc_reg': 8},   # Atelier Yumia v0 / v327680
+         {'call_off': 0xbc, 'alloc_reg': 8},   # DYNASTY WARRIORS: ORIGINS v0
+         {'call_off': 0xc8, 'alloc_reg': 9},   # Wo Long: Fallen Dynasty Complete Edition v0
+     ]},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
      'anchor': 'HAL Basil Parallel.Manager Add/ExecuteAndWait registration hashes, task runner, and UiSys.Master OnSetup',
      'locate': _locate_hal_basil_init,
@@ -4560,5 +8483,15 @@ MATCH_STUBS = {'main': [
      'reviewed': [
          {'fill_off': 0x6f4, 'dev_off': 0x708, 'lookup_off': 0x798, 'barrier_off': 0x7c0,
           'lookup': (0x5286e309, 0x72a00029, 0x52845e0a, 0xb8696909, 0x51000529, 0x9baa2128, 0x529e6c09, 0x72a00ec9, 0xf8696908)},
+     ]},
+    {'name': 'Snowdrop luminance histogram clear barrier',
+     'anchor': 'Gfx_Histogram::Compute histogram_compute_clear -> histogram_compute dispatch pair and NVN barrier GOT',
+     'locate': _locate_snowdrop_histogram_clear_barrier,
+     'stub': snowdrop_histogram_clear_barrier,
+     'reviewed': [
+         {'clear_call': 0x1a4, 'fill_call': 0x1f4, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+          'cbuf_off': 0x2828, 'bar_got': 0x73b98ac},  # Mario + Rabbids Sparks of Hope 1.6.2225577 (v393216)
+         {'clear_call': 0x1a4, 'fill_call': 0x1f4, 'ctx_reg': 20, 'disp_reg': 8, 'fill_disp_reg': 8,
+          'cbuf_off': 0x2828, 'bar_got': 0x6af55e4},  # Mario + Rabbids Sparks of Hope 1.0.2011220 (v0)
      ]},
 ]}
