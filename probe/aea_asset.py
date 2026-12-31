@@ -55,6 +55,16 @@ def main(a):
         with open(a[1], 'rb') as f, open(a[2], 'wb') as o:
             f.seek(off); left = n
             while left: c = f.read(min(left, 1 << 24)); o.write(c); left -= len(c)
+    elif a[0] == 'pbzx':   # pbzx stream (xz chunks) to a plain file
+        import lzma
+        with open(a[1], 'rb') as f, open(a[2], 'wb') as o:
+            if f.read(4) != b'pbzx': raise SystemExit('not pbzx')
+            f.read(8)
+            while True:
+                h = f.read(16)
+                if len(h) < 16: break
+                usize, csize = struct.unpack('>QQ', h); d = f.read(csize)
+                o.write(d if csize == usize else lzma.decompress(d))
     elif a[0] == 'get':
         pre, dest = a[2], Path(a[3])
         with open(a[1], 'rb') as f:
