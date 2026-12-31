@@ -38,7 +38,7 @@ jobs:
       - name: Build
         run: |
           git clone -q --depth 1 --filter=blob:none --sparse -b llvmorg-21.1.8 https://github.com/llvm/llvm-project /tmp/llvm
-          cd /tmp/llvm && git sparse-checkout set runtimes libcxx libcxxabi libunwind cmake llvm/cmake llvm/utils/llvm-lit third-party > /dev/null
+          cd /tmp/llvm && git sparse-checkout set runtimes libcxx libcxxabi libunwind libc cmake llvm/cmake llvm/utils/llvm-lit third-party > /dev/null
           cmake -S runtimes -B build -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DLIBCXX_ENABLE_STATIC=OFF -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
