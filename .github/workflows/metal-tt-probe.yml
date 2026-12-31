@@ -89,7 +89,7 @@ jobs:
           path: /tmp/case
       - name: Tools
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq dmg2img liblzfse1 python3-cryptography libarchive-dev libbz2-dev libssl-dev > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq strace dmg2img liblzfse1 python3-cryptography libarchive-dev libbz2-dev libssl-dev > /dev/null
           mkdir -p /tmp/pm && cd /tmp/pm && git init -q && git fetch -q --depth 1 https://github.com/Cam396/ProjectMalum 9e7ee669cf7396244d7f8dba8023988901025196 && git checkout -q FETCH_HEAD && cd - > /dev/null
           gcc -O2 -pthread -o /tmp/machorun probe/machorun/machorun.c probe/machorun/darwin.c probe/machorun/darwin_more.c -lm -larchive -lbz2 -lcrypto -Wno-deprecated-declarations
           (cd probe/apfs-tool && sh fetch-apfs.sh > /dev/null && cargo build -q --release --locked) && cp probe/apfs-tool/target/release/apfs-tool /tmp/
@@ -133,7 +133,8 @@ jobs:
           echo "=== compile"; set +e; cd /tmp/case && sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
           ( time MACHORUN_TRACE=1 timeout 900 /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a ) > run.log 2>&1; echo "exit $?"; grep -v "^machorun: open " run.log | tail -60; grep "^machorun: open " run.log | tail -25
           for f in /tmp/*-nt-*.err /tmp/*-nt-*.out; do [ -s "$f" ] && { echo "--- $f"; head -c 3000 "$f"; echo; }; done
-          echo "=== applegpu-nt -archs"; timeout 120 /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs 2>&1 | tail -20; echo "exit $?"
+          echo "=== applegpu-nt -archs"; timeout 120 strace -f -e trace=write,writev,exit_group,execve,openat -o /tmp/st.txt /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs; echo "exit $?"
+          grep -v 'ENOENT\|/proc/\|\.so' /tmp/st.txt | tail -40
           ls -la; sha256sum *.mtl4a || true; cmp mac.mtl4a linux.mtl4a && echo SAME || echo DIFFERENT
       - name: Remove the toolchain
         if: always()
