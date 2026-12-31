@@ -549,7 +549,7 @@ static const struct { const char *name; void *value; } more[] = {
     R("pthread_rwlock_tryrdlock", rw_tryrdlock), R("pthread_rwlock_trywrlock", rw_trywrlock), R("pthread_rwlock_unlock", rw_unlock),
     R("pthread_mach_thread_np", s_mach_thread_np), R("pthread_key_delete", s_key_delete), R("__ulock_wait", s_ulock_wait), R("__ulock_wake", s_ulock_wake),
     /* the loader */
-    R("_tlv_bootstrap", machorun_tlv_thunk),
+    R("_tlv_bootstrap", machorun_tlv_thunk), R("_tlv_atexit", s_register_remove),
     R("dlopen", machorun_dlopen), R("dlsym", machorun_dlsym), R("dlerror", machorun_dlerror), R("dladdr", machorun_dladdr), R("dlclose", s_dlclose),
     R("dlopen_preflight", s_dlopen_preflight), R("_dyld_find_unwind_sections", machorun_unwind_sections), R("_dyld_register_func_for_remove_image", s_register_remove),
     R("_dyld_register_func_for_add_image", s_register_remove), R("_NSGetExecutablePath", s_NSGetExecutablePath), R("_NSGetEnviron", s_NSGetEnviron),

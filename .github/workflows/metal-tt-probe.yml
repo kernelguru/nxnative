@@ -127,6 +127,7 @@ jobs:
           L=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/metal/32023/lib
           /tmp/machorun $C --lib $L/libapplegpu24-nt.dylib=lib/libapplegpu24-nt.dylib --imports bin/air-tt > imp2.txt 2>&1 || true
           echo "=== missing with the backend: $(grep -c ^MISSING imp2.txt)"; grep ^MISSING imp2.txt | head -60
+          echo "=== all imports"; for f in lib/*.dylib bin/air-nt bin/air-tt bin/air-config bin/air-pack; do /tmp/machorun $C --imports $f 2>/dev/null | grep '^MISSING'; done | sort | uniq -c | sort -rn | head -80
           echo "=== -version"; timeout 120 /tmp/machorun $C bin/air-tt -version; echo "exit $?"
           echo "=== lib"; ls lib | head -30
           echo "=== compile"; set +e; cd /tmp/case && sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
