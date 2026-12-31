@@ -40,7 +40,7 @@ jobs:
           sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
           xcrun -sdk iphoneos metal-tt -version | head -2
           V=$(dirname $(xcrun -sdk iphoneos -f metal-tt))/../metal/32023
-          echo "=== mac applegpu-nt -archs"; $V/bin/applegpu-nt -archs; echo "exit $?"; $V/bin/air-nt -help 2>&1 | head -30
+          echo "=== mac applegpu-nt"; for a in "-i" "-available-archs ios 26.0" "-impls applegpu_g18p"; do echo "--- $a"; $V/bin/applegpu-nt $a 2>&1 | head -20; done
           echo "=== exports"; nm -gU $V/lib/wrapper-nt.dylib | grep -i airnt | head -30; nm -gU $V/lib/libapplegpu-nt.dylib | grep -i airnt | head -30
           echo "=== wrapper imports"; nm -u $V/lib/wrapper-nt.dylib | grep -v "__Z" | head -80
           time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o mac.mtl4a; ls -la; shasum -a 256 mac.mtl4a
@@ -138,6 +138,7 @@ jobs:
           ( time MACHORUN_TRACE=1 timeout 900 /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a ) > run.log 2>&1; echo "exit $?"; grep -v "^machorun: open " run.log | tail -60; grep "^machorun: open " run.log | tail -25
           for f in /tmp/*-nt-*.err /tmp/*-nt-*.out; do [ -s "$f" ] && { echo "--- $f"; head -c 3000 "$f"; echo; }; done
           echo "=== applegpu-nt -archs"; timeout 120 strace -f -e trace=write,writev,exit_group,execve,openat -o /tmp/st.txt /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs; echo "exit $?"
+          for a in "-i" "-available-archs ios 26.0" "-impls applegpu_g18p"; do echo "--- linux $a"; timeout 120 /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt $a 2>&1 | grep -v "^machorun: open\|^machorun: map" | head -20; done
           echo "--- missing files"; grep ENOENT /tmp/st.txt | grep -v '\.so\|/etc/ld\|glibc-hwcaps\|/usr/lib/aarch64\|/lib/aarch64' | head -20
           echo "--- traced"; MACHORUN_TRACE=1 timeout 120 /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs 2>&1 | grep -v "^machorun: open \|^machorun: map" | head -80
           echo "--- config.yaml"; head -60 /tmp/mt/tc/lib/air-nt/config.yaml
