@@ -35,6 +35,7 @@ struct image {
     struct { uint64_t addr, size; } tlv_data[4]; int tlv_data_count;
     uint64_t eh_frame, eh_frame_size, unwind_info, unwind_info_size, header;
     char *real;                                            /* the file's absolute path, for dladdr() */
+    int fd; uint64_t slice;                                /* the open file, and where its arm64 part starts in it */
 };
 #define MOST_IMAGES 64
 static struct image images[MOST_IMAGES];
@@ -66,7 +67,8 @@ static void open_image(struct image *m) {
     m->size = st.st_size;
     m->file = mmap(NULL, m->size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (m->file == MAP_FAILED) die("%s: %s", m->path, strerror(errno));
-    close(fd);
+    const uint8_t *whole = m->file;
+    m->fd = fd;
     if (__builtin_bswap32(u32(at(m, 0, 8))) == 0xcafebabe) {
         uint32_t n = __builtin_bswap32(u32(m->file + 4)), i;
         for (i = 0; i < n; i++) {
@@ -80,6 +82,7 @@ static void open_image(struct image *m) {
         }
         if (i == n) die("%s has no arm64 code", m->path);
     }
+    m->slice = m->file - whole;
     const uint8_t *head = at(m, 0, 32);
     if (u32(head) != 0xfeedfacf || u32(head + 4) != 0x0100000c) die("%s isn't an arm64 Mach-O file", m->path);
     m->arm64e = (u32(head + 8) & 0xffffff) == 2;
@@ -154,12 +157,23 @@ static void map_image(struct image *m) {
     m->base = ((uint64_t)room + PAGE - 1) & ~(PAGE - 1);
     m->slide = m->base - low;
     m->header = text->vmaddr + m->slide;
-    if (mprotect((void *)m->base, span, PROT_READ | PROT_WRITE)) die("no memory for %s", m->path);
+    /* Each segment is mapped from the file (copy on write), so pages nobody touches are read only when needed and shared
+     * between processes: Apple's GPU libraries are up to 190 MB each. Mach-O segments start at 16 KB in the file. */
+    uint64_t host = sysconf(_SC_PAGESIZE);
     for (int i = 0; i < m->segs; i++) {
         struct segment *s = &m->seg[i];
-        if (strcmp(s->name, "__PAGEZERO") && s->filesize)
-            memcpy((void *)(s->vmaddr + m->slide), at(m, s->fileoff, s->filesize), s->filesize);
+        if (!strcmp(s->name, "__PAGEZERO") || !s->vmsize) continue;
+        uint64_t at_ = s->vmaddr + m->slide, mapped = 0;
+        if (s->filesize && (m->slice + s->fileoff) % host == 0 && at_ % host == 0) {
+            mapped = (s->filesize + host - 1) & ~(host - 1);
+            if (mmap((void *)at_, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, m->fd, m->slice + s->fileoff) == MAP_FAILED) die("can't map %s of %s", s->name, m->path);
+            if (mapped > s->filesize) memset((void *)(at_ + s->filesize), 0, mapped - s->filesize);
+        }
+        uint64_t size = (s->vmsize + PAGE - 1) & ~(PAGE - 1);
+        if (size > mapped && mprotect((void *)(at_ + mapped), size - mapped, PROT_READ | PROT_WRITE)) die("no memory for %s", m->path);
+        if (s->filesize && !mapped) memcpy((void *)at_, at(m, s->fileoff, s->filesize), s->filesize);
     }
+    (void)span;
 }
 
 static void protect(struct image *m) {
@@ -588,10 +602,15 @@ int machorun_executable_path(char *to, uint32_t *size) {
 
 /* Another macOS program is run by machorun, with the same libraries */
 char **machorun_command(const char *path, char *const argv[]) {
+    /* argv[0] of the result is what to run: machorun itself, or with MACHORUN_QEMU (as "qemu-aarch64 [options]") that first */
+    static char self[4096];
+    if (!*self && !realpath("/proc/self/exe", self)) strcpy(self, "/proc/self/exe");
     int n = 0; while (argv[n]) n++;
-    char **out = calloc(n + lib_arg_count + 3, sizeof *out);
+    char *qemu = getenv("MACHORUN_QEMU") ? strdup(getenv("MACHORUN_QEMU")) : NULL;
+    char **out = calloc(n + lib_arg_count + 24, sizeof *out);
     int k = 0;
-    out[k++] = "/proc/self/exe";
+    for (char *t = qemu ? strtok(qemu, " ") : NULL; t && k < 16; t = strtok(NULL, " ")) out[k++] = t;
+    out[k++] = self;
     for (int i = 0; i < lib_arg_count; i++) out[k++] = lib_args[i];
     out[k++] = (char *)path;
     for (int i = 1; i < n; i++) out[k++] = argv[i];

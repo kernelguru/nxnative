@@ -44,12 +44,17 @@ jobs:
           echo "=== exports"; nm -gU $V/lib/wrapper-nt.dylib | grep -i airnt | head -30; nm -gU $V/lib/libapplegpu-nt.dylib | grep -i airnt | head -30
           echo "=== wrapper imports"; nm -u $V/lib/wrapper-nt.dylib | grep -v "__Z" | head -80
           time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o mac.mtl4a; ls -la; shasum -a 256 mac.mtl4a
+          xcrun -sdk iphoneos metal -target air64-apple-ios26.0 -o many.metallib $GITHUB_WORKSPACE/probe/case/many.metal
+          sed "s#MANY_PATH#$PWD/many.metallib#" $GITHUB_WORKSPACE/probe/case/many.mtl4-json > many.mtl4-json
+          time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o mac-many.mtl4a; shasum -a 256 mac-many.mtl4a
       - uses: actions/upload-artifact@v4
         with:
           name: case
           path: |
             /tmp/case/tiny.metallib
             /tmp/case/mac.mtl4a
+            /tmp/case/many.metallib
+            /tmp/case/mac-many.mtl4a
           retention-days: 3
   libcxx:
     # LLVM's libc++ (with libc++abi and libunwind linked in) as a Mach-O arm64 dylib, in place of macOS's own for machorun
@@ -77,8 +82,12 @@ jobs:
           retention-days: 3
   linux:
     needs: [where, libcxx]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,14 +102,25 @@ jobs:
           path: /tmp/case
       - name: Tools
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq strace dmg2img liblzfse1 python3-cryptography libarchive-dev libbz2-dev libssl-dev > /dev/null
+          if [ "$(uname -m)" = x86_64 ]; then
+            # an x86 machine as Marc's: machorun is an arm64 Linux program, run by qemu-user, with arm64 libraries from Ubuntu's ports
+            sudo dpkg --add-architecture arm64
+            sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+            printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates\nComponents: main universe\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/arm64.sources > /dev/null
+            sudo apt-get update -qq && sudo apt-get install -y -qq strace dmg2img liblzfse1 python3-cryptography qemu-user gcc-aarch64-linux-gnu libc6:arm64 libarchive-dev:arm64 libbz2-dev:arm64 libssl-dev:arm64 > /dev/null
+            CC=aarch64-linux-gnu-gcc; echo "RUN=qemu-aarch64" >> $GITHUB_ENV; echo "MACHORUN_QEMU=qemu-aarch64" >> $GITHUB_ENV
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq strace dmg2img liblzfse1 python3-cryptography libarchive-dev libbz2-dev libssl-dev > /dev/null
+            CC=gcc; echo "RUN=" >> $GITHUB_ENV
+          fi
           mkdir -p /tmp/pm && cd /tmp/pm && git init -q && git fetch -q --depth 1 https://github.com/Cam396/ProjectMalum 9e7ee669cf7396244d7f8dba8023988901025196 && git checkout -q FETCH_HEAD && cd - > /dev/null
-          gcc -O2 -pthread -o /tmp/machorun probe/machorun/machorun.c probe/machorun/darwin.c probe/machorun/darwin_more.c -lm -larchive -lbz2 -lcrypto -Wno-deprecated-declarations
+          $CC -O2 -pthread -o /tmp/machorun probe/machorun/machorun.c probe/machorun/darwin.c probe/machorun/darwin_more.c -lm -larchive -lbz2 -lcrypto -Wno-deprecated-declarations
+          file /tmp/machorun
           (cd probe/apfs-tool && sh fetch-apfs.sh > /dev/null && cargo build -q --release --locked) && cp probe/apfs-tool/target/release/apfs-tool /tmp/
       - name: Download and unpack the Metal Toolchain
         env:
           AEA_KEY: ${{ needs.where.outputs.key }}
-          MALUM_LZFSE_SO: /usr/lib/aarch64-linux-gnu/liblzfse.so.1
+          MALUM_LZFSE_SO: liblzfse.so.1
         run: |
           echo "::add-mask::$AEA_KEY"
           mkdir -p /tmp/mt && cd /tmp/mt
@@ -124,25 +144,16 @@ jobs:
           ls -la tc/bin tc/lib; rm -rf asset.zip img.raw a
       - name: air-tt under machorun
         run: |
-          cd /tmp/mt/tc
+          set +e
           C="--lib /usr/lib/libc++.1.dylib=/tmp/libcxx/libc++.1.dylib"
-          /tmp/machorun $C --imports bin/air-tt > imp.txt 2>&1 || true
-          echo "=== missing for air-tt: $(grep -c ^MISSING imp.txt)"; grep ^MISSING imp.txt | head -40
-          L=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/metal/32023/lib
-          /tmp/machorun $C --lib $L/libapplegpu24-nt.dylib=lib/libapplegpu24-nt.dylib --imports bin/air-tt > imp2.txt 2>&1 || true
-          echo "=== missing with the backend: $(grep -c ^MISSING imp2.txt)"; grep ^MISSING imp2.txt | head -60
-          echo "=== all imports"; for f in lib/*.dylib bin/air-nt bin/air-tt bin/air-config bin/air-pack; do /tmp/machorun $C --imports $f 2>/dev/null | grep '^MISSING'; done | grep -v '  __ZN.\?4llvm\|  __ZTVN4llvm' | sort | uniq -c | sort -rn | head -40
-          echo "=== -version"; timeout 120 /tmp/machorun $C bin/air-tt -version; echo "exit $?"
-          echo "=== lib"; ls lib | head -30
-          echo "=== compile"; set +e; cd /tmp/case && sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
-          ( time MACHORUN_TRACE=1 timeout 900 /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a ) > run.log 2>&1; echo "exit $?"; grep -v "^machorun: open " run.log | tail -60; grep "^machorun: open " run.log | tail -25
-          for f in /tmp/*-nt-*.err /tmp/*-nt-*.out; do [ -s "$f" ] && { echo "--- $f"; head -c 3000 "$f"; echo; }; done
-          echo "=== applegpu-nt -archs"; timeout 120 strace -f -e trace=write,writev,exit_group,execve,openat -o /tmp/st.txt /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs; echo "exit $?"
-          for a in "-i" "-available-archs ios 26.0" "-impls applegpu_g18p"; do echo "--- linux $a"; timeout 120 /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt $a 2>&1 | grep -v "^machorun: open\|^machorun: map" | head -20; done
-          echo "--- missing files"; grep ENOENT /tmp/st.txt | grep -v '\.so\|/etc/ld\|glibc-hwcaps\|/usr/lib/aarch64\|/lib/aarch64' | head -20
-          echo "--- traced"; MACHORUN_TRACE=1 timeout 120 /tmp/machorun $C /tmp/mt/tc/bin/applegpu-nt -archs 2>&1 | grep -v "^machorun: open \|^machorun: map" | head -80
-          echo "--- config.yaml"; head -60 /tmp/mt/tc/lib/air-nt/config.yaml
-          ls -la; sha256sum *.mtl4a || true; cmp mac.mtl4a linux.mtl4a && echo SAME || echo DIFFERENT
+          cd /tmp/case
+          sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
+          sed "s#MANY_PATH#$PWD/many.metallib#" $GITHUB_WORKSPACE/probe/case/many.mtl4-json > many.mtl4-json
+          echo "=== one pipeline"; /usr/bin/time -v $RUN /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o linux.mtl4a 2> t1.txt; echo "exit $?"
+          grep -E "Elapsed|Maximum resident|User time|System time" t1.txt; grep -v "^\s" t1.txt | tail -5
+          echo "=== 64 pipelines"; /usr/bin/time -v $RUN /tmp/machorun $C /tmp/mt/tc/bin/air-tt -arch applegpu_g18p -ios-version-min 26.0 many.mtl4-json -o linux-many.mtl4a 2> t2.txt; echo "exit $?"
+          grep -E "Elapsed|Maximum resident|User time|System time" t2.txt; grep -v "^\s" t2.txt | tail -5
+          sha256sum *.mtl4a; cmp mac.mtl4a linux.mtl4a && echo "SAME one"; cmp mac-many.mtl4a linux-many.mtl4a && echo "SAME many"
       - name: Remove the toolchain
         if: always()
         run: rm -rf /tmp/mt

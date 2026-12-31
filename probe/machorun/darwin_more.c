@@ -173,7 +173,7 @@ static int is_macho(const char *path) {
     return magic == 0xfeedfacf || magic == 0xbebafeca;
 }
 static int s_execve(const char *path, char *const argv[], char *const envp[]) {
-    if (is_macho(path)) { char **a = machorun_command(path, argv); return execve("/proc/self/exe", a, envp); }
+    if (is_macho(path)) { char **a = machorun_command(path, argv); return execve(a[0], a, envp); }
     return execve(path, argv, envp);
 }
 static int s_execv(const char *path, char *const argv[]) { return s_execve(path, argv, environ); }
@@ -186,7 +186,7 @@ static int fa_dup2(posix_spawn_file_actions_t **a, int fd, int to) { return posi
 static int fa_close(posix_spawn_file_actions_t **a, int fd) { return posix_spawn_file_actions_addclose(*a, fd); }
 static int s_posix_spawn(pid_t *pid, const char *path, posix_spawn_file_actions_t **a, void **attr, char *const argv[], char *const envp[]) {
     (void)attr;
-    if (is_macho(path)) return posix_spawn(pid, "/proc/self/exe", a ? *a : NULL, NULL, machorun_command(path, argv), envp ? envp : environ);
+    if (is_macho(path)) { char **c = machorun_command(path, argv); return posix_spawn(pid, c[0], a ? *a : NULL, NULL, c, envp ? envp : environ); }
     return posix_spawn(pid, path, a ? *a : NULL, NULL, argv, envp ? envp : environ);
 }
 static pid_t s_wait4(pid_t pid, int *status, int options, struct rusage *u) { int s; pid_t r = wait4(pid, &s, options, u); if (r > 0 && status) *status = wait_status(s); return r; }
