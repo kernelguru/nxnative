@@ -114,9 +114,8 @@ jobs:
           P=; for p in "" @1 @2; do /tmp/apfs-tool ls "img.raw$p:first:/" > /dev/null 2>&1 && { P=$p; break; }; done; echo "part: $P"
           /tmp/apfs-tool ls "img.raw$P:first:/"
           V=Metal.xctoolchain/usr/metal/32023
-          mkdir -p tc/bin tc/lib
-          sudo /tmp/apfs-tool get "img.raw$P:first:/$V/bin/air-tt" tc/bin/air-tt
-          sudo /tmp/apfs-tool get "img.raw$P:first:/$V/lib" tc/lib; sudo chown -R runner tc
+          sudo /tmp/apfs-tool get "img.raw$P:first:/$V" tc; sudo chown -R runner tc; ls tc; du -sh tc
+          echo "=== ToolchainInfo"; cat tc/ToolchainInfo.json 2>/dev/null | head -30; /tmp/apfs-tool ls "img.raw$P:first:/Metal.xctoolchain"; /tmp/apfs-tool ls "img.raw$P:first:/Metal.xctoolchain/usr/metal"
           echo "=== lib/applegpu-nt"; /tmp/apfs-tool ls "img.raw$P:first:/$V/lib/applegpu-nt" | head -50
           ls -la tc/bin tc/lib; rm -rf asset.zip img.raw a
       - name: air-tt under machorun
