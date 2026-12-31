@@ -228,7 +228,7 @@ static uint64_t resolve(struct image *m, const char *symbol, int ordinal, int we
             if (ordinal > 0 && images[i].name && strcmp(images[i].name, library)) continue;
             found = exported(&images[i], symbol);
         }
-    if (!found && *symbol == '_') found = (uint64_t)darwin_symbol(symbol + 1);
+    if (!found) found = (uint64_t)darwin_symbol(*symbol == '_' ? symbol + 1 : symbol);   /* dyld_stub_binder has no underscore; lazy pointers are bound at once, so it is never called */
     if (list_only) printf("%-8s %-60s %s\n", found ? "ok" : weak ? "weak" : "MISSING", symbol, library);
     if (!found && !weak) {
         missing++;
