@@ -39,6 +39,10 @@ jobs:
           xcrun -sdk iphoneos metal -target air64-apple-ios26.0 -o tiny.metallib $GITHUB_WORKSPACE/probe/case/tiny.metal
           sed "s#TINY_PATH#$PWD/tiny.metallib#" $GITHUB_WORKSPACE/probe/case/tiny.mtl4-json > tiny.mtl4-json
           xcrun -sdk iphoneos metal-tt -version | head -2
+          V=$(dirname $(xcrun -sdk iphoneos -f metal-tt))/../metal/32023
+          echo "=== mac applegpu-nt -archs"; $V/bin/applegpu-nt -archs; echo "exit $?"; $V/bin/air-nt -help 2>&1 | head -30
+          echo "=== exports"; nm -gU $V/lib/wrapper-nt.dylib | grep -i airnt | head -30; nm -gU $V/lib/libapplegpu-nt.dylib | grep -i airnt | head -30
+          echo "=== wrapper imports"; nm -u $V/lib/wrapper-nt.dylib | grep -v "__Z" | head -80
           time xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 26.0 tiny.mtl4-json -o mac.mtl4a; ls -la; shasum -a 256 mac.mtl4a
       - uses: actions/upload-artifact@v4
         with:
