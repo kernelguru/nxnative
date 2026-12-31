@@ -1,31 +1,16 @@
-# One-off probe: which libraries and libSystem functions metal-tt (Apple's Metal Toolchain) imports, to judge whether
-# malum-linux-builder's machorun (pectin/aot) could run it on Linux. Only text lists leave the runner, no Apple file.
+# One-off probe for running metal-tt (air-tt) with malum-linux-builder's machorun on Linux. Only text leaves the runner, no Apple file.
 name: metal-tt probe
 on:
   push:
     branches: [probe-metal-tt]
 jobs:
-  probe:
+  where:
     runs-on: macos-26-intel
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
-      - name: Download the Metal Toolchain
+      - name: Where the Metal Toolchain comes from
         run: |
-          xcodebuild -version
-          xcodebuild -downloadComponent MetalToolchain 2>&1 | tail -5
-      - name: air-tt and the GPU backends it loads
-        run: |
-          T=$(xcrun -sdk iphoneos -f metal-tt); R=$(cd "$(dirname "$T")/../.." && pwd); V=$R/usr/metal/32023
-          ls -la $V/bin | grep -E " (air-tt|metal-tt|air-nt|applegpu-nt)" ; ls -la $V/lib | head -40
-          for f in $V/bin/air-tt $V/bin/air-nt $V/lib/libapplegpu24-nt.dylib $V/lib/libapplegpu-nt.dylib; do
-            [ -e "$f" ] || { echo "=== missing $f"; continue; }
-            f=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$f")
-            echo "=== $f ($(du -h "$f" | cut -f1))"
-            otool -arch arm64 -L "$f" | tail -n +2
-            nm -arch arm64 -u "$f" 2>/dev/null | sort -u > /tmp/u.txt
-            echo "--- undefined: $(wc -l < /tmp/u.txt) total"
-            awk '{s=$1; sub(/^_+/,"",s); if (s ~ /^(objc|OBJC)/) k="objc"; else if (s ~ /^dispatch/) k="dispatch"; else if (s ~ /^(CF|kCF)/) k="CoreFoundation"; else if (s ~ /^xpc/) k="xpc"; else if (s ~ /^pthread/) k="pthread"; else if (s ~ /^Z/) k="c++"; else if (s ~ /^(mach|task|vm_|thread_|host_|semaphore)/) k="mach"; else k="libc/other"; c[k]++} END{for (k in c) print c[k], k}' /tmp/u.txt | sort -rn
-            echo "--- non-C++ list"; grep -v '^__Z' /tmp/u.txt | tr '\n' ' '; echo
-            echo "--- dlopen strings"; strings -a "$f" | grep -E "\.dylib|\.bundle|nt\.dylib|@rpath|@loader_path|@executable_path" | sort -u | head -30
-          done
-          echo "=== metal-tt help"; $V/bin/air-tt --help 2>&1 | head -30 || true
+          xcodebuild -downloadComponent MetalToolchain -verbose 2>&1 | grep -i -E "http|url|asset|download|\.dmg|\.aar|cryptex|mesu" | head -40
+          echo "=== DVTDownloads"; find ~/Library/Developer/DVTDownloads -maxdepth 3 -exec ls -lad {} + 2>/dev/null | grep -v '/mounts/[0-9a-f]*/' | head -40
+          echo "=== mounts"; mount | grep -i metal; hdiutil info 2>/dev/null | grep -E "image-path|/dev/disk|Metal" | head
+          echo "=== asset catalogs"; find /System/Library/AssetsV2 /private/var/MobileAsset -maxdepth 3 -iname '*metal*' 2>/dev/null | head
