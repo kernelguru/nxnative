@@ -1,0 +1,120 @@
+{
+ "libraries": [
+  {
+   "label": "tiny",
+   "path": "TINY_PATH"
+  }
+ ],
+ "function_descriptors": {
+  "library_function_descriptors": [
+   {
+    "label": "tiny.vs",
+    "library": "lib:tiny",
+    "name": "vs"
+   },
+   {
+    "label": "tiny.fs",
+    "library": "lib:tiny",
+    "name": "fs"
+   }
+  ]
+ },
+ "pipeline_descriptors": {
+  "render_pipeline_descriptors": [
+   {
+    "vertex_function_descriptor": "fnd:tiny.vs",
+    "fragment_function_descriptor": "fnd:tiny.fs",
+    "color_attachments": [
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     },
+     {
+      "pixel_format": "Unspecialized",
+      "write_mask": "Unspecialized",
+      "blending_state": "Unspecialized",
+      "alpha_blend_operation": "Unspecialized",
+      "rgb_blend_operation": "Unspecialized",
+      "destination_alpha_blend_factor": "Unspecialized",
+      "destination_rgb_blend_factor": "Unspecialized",
+      "source_alpha_blend_factor": "Unspecialized",
+      "source_rgb_blend_factor": "Unspecialized"
+     }
+    ]
+   }
+  ]
+ }
+}

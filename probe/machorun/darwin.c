@@ -832,7 +832,7 @@ static const struct { const char *name; void *value; } table[] = {
 void *darwin_symbol(const char *name) {
     for (size_t i = 0; i < sizeof table / sizeof *table; i++)
         if (!strcmp(table[i].name, name)) return table[i].value;
-    return NULL;
+    return darwin_more_symbol(name);
 }
 
 /* macOS shows every program a read-only page about the processor. The optional features stay off, as Cortex-A76 has few. */

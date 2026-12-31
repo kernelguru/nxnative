@@ -30,9 +30,15 @@ struct image {
     uint32_t fix_off, fix_size, trie_off, trie_size;
     uint64_t init_ptrs, init_ptr_count, init_offs, init_off_count;
     int arm64e, tlv, old_binds;
+    uint64_t tlv_vars, tlv_vars_size, tlv_start, tlv_end;   /* __thread_vars, and the template of __thread_data / __thread_bss */
+    struct { uint64_t addr, size; } tlv_data[4]; int tlv_data_count;
+    uint64_t eh_frame, eh_frame_size, unwind_info, unwind_info_size, header;
+    char *real;                                            /* the file's absolute path, for dladdr() */
 };
-static struct image images[16];
-static int image_count, list_only, missing;
+#define MOST_IMAGES 64
+static struct image images[MOST_IMAGES];
+static int image_count, list_only, missing, image_count_at_start;
+#define TRACE_LOAD(p) do { if (getenv("MACHORUN_TRACE")) fprintf(stderr, "machorun: loaded %s\n", p); } while (0)
 
 void die(const char *format, ...) {
     va_list list;
@@ -53,6 +59,7 @@ static uint64_t u64(const void *p) { uint64_t v; memcpy(&v, p, 8); return v; }
 
 static void open_image(struct image *m) {
     int fd = open(m->path, O_RDONLY | O_CLOEXEC);
+    m->real = realpath(m->path, NULL);
     struct stat st;
     if (fd < 0 || fstat(fd, &st)) die("%s: %s", m->path, strerror(errno));
     m->size = st.st_size;
@@ -93,7 +100,15 @@ static void open_image(struct image *m) {
                 uint32_t type = u32(x + 64) & 0xff;
                 if (type == 0x09) { m->init_ptrs = u64(x + 32); m->init_ptr_count = u64(x + 40) / 8; }
                 if (type == 0x16) { m->init_offs = u64(x + 32); m->init_off_count = u64(x + 40) / 4; }
-                if (type == 0x13) m->tlv = 1;
+                uint64_t addr = u64(x + 32), size = u64(x + 40);
+                if (type == 0x13) { m->tlv = 1; m->tlv_vars = addr; m->tlv_vars_size = size; }
+                if (type == 0x11 || type == 0x12) {
+                    if (!m->tlv_start || addr < m->tlv_start) m->tlv_start = addr;
+                    if (addr + size > m->tlv_end) m->tlv_end = addr + size;
+                    if (type == 0x11 && m->tlv_data_count < 4) { m->tlv_data[m->tlv_data_count].addr = addr; m->tlv_data[m->tlv_data_count++].size = size; }
+                }
+                if (!strncmp((const char *)x, "__eh_frame", 16)) { m->eh_frame = addr; m->eh_frame_size = size; }
+                if (!strncmp((const char *)x, "__unwind_info", 16)) { m->unwind_info = addr; m->unwind_info_size = size; }
             }
             break;
         }
@@ -135,6 +150,7 @@ static void map_image(struct image *m) {
     if (room == MAP_FAILED) die("no memory for %s", m->path);
     m->base = ((uint64_t)room + PAGE - 1) & ~(PAGE - 1);
     m->slide = m->base - low;
+    m->header = text->vmaddr + m->slide;
     if (mprotect((void *)m->base, span, PROT_READ | PROT_WRITE)) die("no memory for %s", m->path);
     for (int i = 0; i < m->segs; i++) {
         struct segment *s = &m->seg[i];
@@ -330,11 +346,187 @@ static void initialize(struct image *m, int argc, char **argv, char **envp, char
     }
 }
 
+
+/* --- thread-local variables ------------------------------------------------------------------------------------------
+ * dyld's way: each descriptor in __thread_vars is {thunk, key, offset}; the thunk returns this thread's address of the
+ * variable in x0 and keeps every other register. Here the key is the image's number and each thread gets its own copy
+ * of the image's template on first use. */
+uint64_t machorun_tlv_get(uint64_t *descriptor);
+uint64_t machorun_tlv_get(uint64_t *descriptor) {
+    static __thread uint8_t *blocks[MOST_IMAGES];
+    uint64_t k = descriptor[1];
+    if (k >= (uint64_t)image_count) die("bad thread-local descriptor");
+    if (!blocks[k]) {
+        struct image *m = &images[k];
+        uint8_t *b = calloc(1, m->tlv_end - m->tlv_start + 16);
+        if (!b) die("no memory for thread-local variables");
+        for (int i = 0; i < m->tlv_data_count; i++)
+            memcpy(b + (m->tlv_data[i].addr - m->tlv_start), (void *)(m->tlv_data[i].addr + m->slide), m->tlv_data[i].size);
+        blocks[k] = b;
+    }
+    return (uint64_t)blocks[k] + descriptor[2];
+}
+void machorun_tlv_thunk(void);
+asm(".text\n.global machorun_tlv_thunk\n.type machorun_tlv_thunk, %function\nmachorun_tlv_thunk:\n"
+    " stp x29, x30, [sp, #-16]!\n mov x29, sp\n"
+    " stp x1, x2, [sp, #-16]!\n stp x3, x4, [sp, #-16]!\n stp x5, x6, [sp, #-16]!\n stp x7, x8, [sp, #-16]!\n"
+    " stp x9, x10, [sp, #-16]!\n stp x11, x12, [sp, #-16]!\n stp x13, x14, [sp, #-16]!\n stp x15, x16, [sp, #-16]!\n stp x17, x18, [sp, #-16]!\n"
+    " stp q0, q1, [sp, #-32]!\n stp q2, q3, [sp, #-32]!\n stp q4, q5, [sp, #-32]!\n stp q6, q7, [sp, #-32]!\n"
+    " stp q16, q17, [sp, #-32]!\n stp q18, q19, [sp, #-32]!\n stp q20, q21, [sp, #-32]!\n stp q22, q23, [sp, #-32]!\n"
+    " stp q24, q25, [sp, #-32]!\n stp q26, q27, [sp, #-32]!\n stp q28, q29, [sp, #-32]!\n stp q30, q31, [sp, #-32]!\n"
+    " mrs x9, nzcv\n str x9, [sp, #-16]!\n"
+    " bl machorun_tlv_get\n"
+    " ldr x9, [sp], #16\n msr nzcv, x9\n"
+    " ldp q30, q31, [sp], #32\n ldp q28, q29, [sp], #32\n ldp q26, q27, [sp], #32\n ldp q24, q25, [sp], #32\n"
+    " ldp q22, q23, [sp], #32\n ldp q20, q21, [sp], #32\n ldp q18, q19, [sp], #32\n ldp q16, q17, [sp], #32\n"
+    " ldp q6, q7, [sp], #32\n ldp q4, q5, [sp], #32\n ldp q2, q3, [sp], #32\n ldp q0, q1, [sp], #32\n"
+    " ldp x17, x18, [sp], #16\n ldp x15, x16, [sp], #16\n ldp x13, x14, [sp], #16\n ldp x11, x12, [sp], #16\n ldp x9, x10, [sp], #16\n"
+    " ldp x7, x8, [sp], #16\n ldp x5, x6, [sp], #16\n ldp x3, x4, [sp], #16\n ldp x1, x2, [sp], #16\n"
+    " ldp x29, x30, [sp], #16\n ret\n");
+
+static void thread_locals(struct image *m) {
+    if (!m->tlv) return;
+    uint64_t *d = (uint64_t *)(m->tlv_vars + m->slide);
+    for (uint64_t i = 0; i < m->tlv_vars_size / 24; i++) {
+        d[3 * i] = (uint64_t)machorun_tlv_thunk;
+        d[3 * i + 1] = m - images;
+    }
+}
+
+/* --- what dyld answers at run time ----------------------------------------------------------------------------------- */
+static int saved_argc; static char **saved_argv, **saved_envp;
+static char *lib_args[2 * MOST_IMAGES]; static int lib_arg_count;
+static char dl_error[512];
+
+static struct image *image_at(uint64_t address) {
+    for (int i = 0; i < image_count; i++) {
+        struct image *m = &images[i];
+        for (int k = 0; k < m->segs; k++) {
+            struct segment *s = &m->seg[k];
+            if (strcmp(s->name, "__PAGEZERO") && address >= s->vmaddr + m->slide && address < s->vmaddr + m->slide + s->vmsize) return m;
+        }
+    }
+    return NULL;
+}
+
+static const char *base_name(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
+
+static void initialize(struct image *m, int argc, char **argv, char **envp, char **apple);
+static void protect(struct image *m);
+static void fix(struct image *m);
+static char *apple_env[] = {"executable_path=program", NULL};
+
+/* The file of a library an image needs: @loader_path, @rpath (beside it, then ../lib) and absolute paths that exist */
+static char *find_library(struct image *by, const char *name) {
+    char dir[4096], try_[4096];
+    snprintf(dir, sizeof dir, "%s", by && by->real ? by->real : ".");
+    char *slash = strrchr(dir, '/'); if (slash) *slash = 0;
+    const char *rest = !strncmp(name, "@loader_path/", 13) ? name + 13 : !strncmp(name, "@rpath/", 7) ? name + 7 : !strncmp(name, "@executable_path/", 17) ? name + 17 : NULL;
+    if (!rest) return access(name, R_OK) ? NULL : strdup(name);
+    snprintf(try_, sizeof try_, "%s/%s", dir, rest); if (!access(try_, R_OK)) return strdup(try_);
+    snprintf(try_, sizeof try_, "%s/../lib/%s", dir, rest); if (!access(try_, R_OK)) return strdup(try_);
+    return NULL;
+}
+
+static struct image *loaded(const char *path) {
+    char *real = realpath(path, NULL);
+    for (int i = 0; i < image_count; i++) {
+        struct image *m = &images[i];
+        if ((m->name && !strcmp(m->name, path)) || (real && m->real && !strcmp(m->real, real)) || !strcmp(m->path, path)) { free(real); return m; }
+    }
+    for (int i = 0; i < image_count; i++)   /* a library given with --lib by its install name, asked for by another path */
+        if (images[i].name && !strcmp(base_name(images[i].name), base_name(path)) && strncmp(path, "/usr/lib/", 9) && strncmp(path, "/System/", 8)) { free(real); return &images[i]; }
+    free(real);
+    return NULL;
+}
+
+void *machorun_dlopen(const char *path, int mode) {
+    (void)mode;
+    if (!path) return &images[image_count_at_start - 1];
+    struct image *m = loaded(path);
+    if (m) return m;
+    if (access(path, R_OK)) { snprintf(dl_error, sizeof dl_error, "dlopen(%s): no such file", path); return NULL; }
+    if (image_count == MOST_IMAGES) { snprintf(dl_error, sizeof dl_error, "dlopen(%s): too many images", path); return NULL; }
+    int first = image_count;
+    m = &images[image_count++];
+    m->path = strdup(path);
+    open_image(m); map_image(m);
+    /* the libraries it needs that aren't there yet and aren't macOS's own */
+    for (int k = first; k < image_count; k++)
+        for (int n = 0; n < images[k].need_count; n++) {
+            const char *need = images[k].needs[n];
+            if (!strncmp(need, "/usr/lib/", 9) || !strncmp(need, "/System/", 8) || loaded(need)) continue;
+            char *file = find_library(&images[k], need);
+            if (!file) { snprintf(dl_error, sizeof dl_error, "dlopen(%s): %s not found", path, need); continue; }
+            struct image *d = &images[image_count++];
+            d->path = file; d->name = need;
+            open_image(d); map_image(d);
+        }
+    int before = missing;
+    for (int k = first; k < image_count; k++) fix(&images[k]);
+    if (missing != before) die("dlopen(%s): %d functions are missing", path, missing - before);
+    for (int k = first; k < image_count; k++) { thread_locals(&images[k]); protect(&images[k]); }
+    for (int k = first; k < image_count; k++) initialize(&images[k], saved_argc, saved_argv, saved_envp, apple_env);
+    TRACE_LOAD(path);
+    return m;
+}
+
+void *machorun_dlsym(void *handle, const char *name) {
+    char symbol[1024];
+    snprintf(symbol, sizeof symbol, "_%s", name);
+    if (handle == (void *)-2 || handle == (void *)-1 || handle == (void *)-3 || handle == (void *)-5) {   /* RTLD_DEFAULT, NEXT, SELF, MAIN_ONLY */
+        for (int i = 0; i < image_count; i++) { uint64_t a = exported(&images[i], symbol); if (a) return (void *)a; }
+    } else {
+        uint64_t a = exported((struct image *)handle, symbol); if (a) return (void *)a;
+    }
+    void *d = darwin_symbol(name);
+    if (!d) snprintf(dl_error, sizeof dl_error, "dlsym(%s): symbol not found", name);
+    return d;
+}
+char *machorun_dlerror(void) { if (!*dl_error) return NULL; static char copy[512]; memcpy(copy, dl_error, sizeof copy); *dl_error = 0; return copy; }
+
+int machorun_dladdr(const void *address, void **info) {   /* Dl_info: fname, fbase, sname, saddr */
+    struct image *m = image_at((uint64_t)address);
+    if (!m) return 0;
+    info[0] = m->real ? m->real : (char *)m->path; info[1] = (void *)m->header; info[2] = NULL; info[3] = NULL;
+    return 1;
+}
+
+int machorun_unwind_sections(uint64_t address, uint64_t *info) {   /* struct dyld_unwind_sections */
+    struct image *m = image_at(address);
+    if (!m) return 0;
+    info[0] = m->header;
+    info[1] = m->eh_frame ? m->eh_frame + m->slide : 0; info[2] = m->eh_frame_size;
+    info[3] = m->unwind_info ? m->unwind_info + m->slide : 0; info[4] = m->unwind_info_size;
+    return 1;
+}
+
+int machorun_executable_path(char *to, uint32_t *size) {
+    struct image *p = &images[image_count_at_start - 1];
+    const char *path = p->real ? p->real : p->path;
+    if (strlen(path) + 1 > *size) { *size = strlen(path) + 1; return -1; }
+    strcpy(to, path);
+    return 0;
+}
+
+/* Another macOS program is run by machorun, with the same libraries */
+char **machorun_command(const char *path, char *const argv[]) {
+    int n = 0; while (argv[n]) n++;
+    char **out = calloc(n + lib_arg_count + 3, sizeof *out);
+    int k = 0;
+    out[k++] = "/proc/self/exe";
+    for (int i = 0; i < lib_arg_count; i++) out[k++] = lib_args[i];
+    out[k++] = (char *)path;
+    for (int i = 1; i < n; i++) out[k++] = argv[i];
+    return out;
+}
+
 int main(int argc, char **argv, char **envp) {
     int i = 1;
     for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
         if (!strcmp(argv[i], "--imports")) { list_only = 1; continue; }
-        if (!strcmp(argv[i], "--lib") && i + 1 < argc && strchr(argv[i + 1], '=') && image_count < 15) {
+        if (!strcmp(argv[i], "--lib") && i + 1 < argc && strchr(argv[i + 1], '=') && image_count < MOST_IMAGES - 1) {
+            lib_args[lib_arg_count++] = argv[i]; lib_args[lib_arg_count++] = argv[i + 1];
             char *pair = strdup(argv[++i]), *equal = strchr(pair, '=');
             *equal = 0;
             images[image_count].name = pair;
@@ -349,20 +541,17 @@ int main(int argc, char **argv, char **envp) {
     for (int k = 0; k < image_count; k++) { open_image(&images[k]); map_image(&images[k]); }
     for (int k = 0; k < image_count; k++) {
         if (list_only) printf("%s: %s\n", images[k].path, images[k].arm64e ? "arm64e" : "arm64");
-        if (images[k].tlv) {
-            if (!list_only) die("%s has thread-local variables, which aren't supported", images[k].path);
-            puts("MISSING  thread-local variables");
-            missing++;
-        }
         fix(&images[k]);
     }
     if (list_only) { printf("%d missing\n", missing); return missing ? 3 : 0; }
     if (missing) die("%d functions are missing", missing);
-    for (int k = 0; k < image_count; k++) protect(&images[k]);
+    for (int k = 0; k < image_count; k++) { thread_locals(&images[k]); protect(&images[k]); }
+    image_count_at_start = image_count;
+    saved_argc = argc - i; saved_argv = argv + i; saved_envp = envp;
     if (!program->entry) die("%s has no main function", program->path);
     darwin_start(argv[i]);
-    static char *apple[] = {"executable_path=program", NULL};
-    for (int k = 0; k < image_count; k++) initialize(&images[k], argc - i, argv + i, envp, apple);
+    int start_count = image_count;
+    for (int k = 0; k < start_count; k++) initialize(&images[k], argc - i, argv + i, envp, apple_env);
     int (*entry)(int, char **, char **, char **) = (void *)(program->base + program->entry);
-    exit(entry(argc - i, argv + i, envp, apple));
+    exit(entry(argc - i, argv + i, envp, apple_env));
 }
