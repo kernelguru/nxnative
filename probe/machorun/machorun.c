@@ -28,6 +28,7 @@ struct image {
     const char *needs[64]; int need_count;
     uint64_t base, slide, entry;
     uint32_t fix_off, fix_size, trie_off, trie_size;
+    uint32_t rebase_off, rebase_size, bind_off, bind_size, lazy_off, lazy_size;   /* LC_DYLD_INFO */
     uint64_t init_ptrs, init_ptr_count, init_offs, init_off_count;
     int arm64e, tlv, old_binds;
     uint64_t tlv_vars, tlv_vars_size, tlv_start, tlv_end;   /* __thread_vars, and the template of __thread_data / __thread_bss */
@@ -122,6 +123,8 @@ static void open_image(struct image *m) {
         case 0x80000034: m->fix_off = u32(c + 8); m->fix_size = u32(c + 12); break;
         case 0x22: case 0x80000022:                                             /* LC_DYLD_INFO */
             m->old_binds = 1;
+            m->rebase_off = u32(c + 8); m->rebase_size = u32(c + 12); m->bind_off = u32(c + 16); m->bind_size = u32(c + 20);
+            m->lazy_off = u32(c + 32); m->lazy_size = u32(c + 36);
             m->trie_off = u32(c + 40); m->trie_size = u32(c + 44);
             break;
         }
@@ -250,9 +253,81 @@ static uint64_t sign(uint64_t pointer, uint64_t place, int key, int diversify, u
     return x0;
 }
 
+static int64_t sleb(const uint8_t **p, const uint8_t *end) {
+    int64_t value = 0; int shift = 0; uint8_t byte;
+    do { if (*p >= end) die("bad number in bindings"); byte = *(*p)++; value |= (int64_t)(byte & 0x7f) << shift; shift += 7; } while (byte & 0x80);
+    if (shift < 64 && (byte & 0x40)) value |= -((int64_t)1 << shift);
+    return value;
+}
+
+/* The older format: rebase and bind opcodes (<mach-o/loader.h>, REBASE_OPCODE_* and BIND_OPCODE_*) */
+static uint64_t old_place(struct image *m, int segment, uint64_t offset) {
+    if (segment >= m->segs) die("%s: bad segment in bindings", m->path);
+    return m->seg[segment].vmaddr + m->slide + offset;
+}
+static void old_rebase(struct image *m) {
+    const uint8_t *p = m->rebase_size ? at(m, m->rebase_off, m->rebase_size) : NULL, *end = p + m->rebase_size;
+    int segment = 0; uint64_t offset = 0;
+    while (p && p < end) {
+        uint8_t op = *p & 0xf0, imm = *p & 0x0f; p++;
+        uint64_t count, skip;
+        switch (op) {
+        case 0x00: return;
+        case 0x10: break;
+        case 0x20: segment = imm; offset = uleb(&p, end); break;
+        case 0x30: offset += uleb(&p, end); break;
+        case 0x40: offset += imm * 8; break;
+        case 0x50: case 0x60: case 0x70: case 0x80:
+            count = op == 0x50 ? imm : op == 0x70 ? 1 : uleb(&p, end);
+            skip = op == 0x70 ? uleb(&p, end) : op == 0x80 ? uleb(&p, end) : 0;
+            for (uint64_t i = 0; i < count; i++) {
+                uint64_t *q = (uint64_t *)old_place(m, segment, offset);
+                *q += m->slide;
+                offset += 8 + skip;
+            }
+            break;
+        default: die("%s: rebase opcode %#x", m->path, op);
+        }
+    }
+}
+static void old_bind(struct image *m, uint32_t off, uint32_t size, int lazy) {
+    const uint8_t *p = size ? at(m, off, size) : NULL, *end = p + size;
+    int segment = 0, ordinal = 0, weak = 0; uint64_t offset = 0; int64_t addend = 0; const char *symbol = NULL;
+    while (p && p < end) {
+        uint8_t op = *p & 0xf0, imm = *p & 0x0f; p++;
+        uint64_t count = 1, skip = 0;
+        switch (op) {
+        case 0x00: if (lazy) continue; return;
+        case 0x10: ordinal = imm; break;
+        case 0x20: ordinal = uleb(&p, end); break;
+        case 0x30: ordinal = imm ? (int8_t)(0xf0 | imm) : 0; break;
+        case 0x40: symbol = (const char *)p; weak = imm & 1; p += strnlen(symbol, end - p) + 1; break;
+        case 0x50: break;
+        case 0x60: addend = sleb(&p, end); break;
+        case 0x70: segment = imm; offset = uleb(&p, end); break;
+        case 0x80: offset += uleb(&p, end); break;
+        case 0x90: case 0xa0: case 0xb0: case 0xc0:
+            if (op == 0xc0) { count = uleb(&p, end); skip = uleb(&p, end); }
+            for (uint64_t i = 0; i < count; i++) {
+                uint64_t v = resolve(m, symbol, ordinal, weak);
+                if (!list_only && !missing) { uint64_t *q = (uint64_t *)old_place(m, segment, offset); *q = v ? v + addend : 0; }
+                offset += 8 + skip;
+            }
+            if (op == 0xa0) offset += uleb(&p, end);
+            if (op == 0xb0) offset += imm * 8;
+            break;
+        default: die("%s: bind opcode %#x", m->path, op);
+        }
+    }
+}
+
 static void fix(struct image *m) {
     if (!m->fix_size) {
-        if (m->old_binds) die("%s uses the older kind of bindings (LC_DYLD_INFO)", m->path);
+        if (m->old_binds) {
+            if (!list_only) old_rebase(m);
+            old_bind(m, m->bind_off, m->bind_size, 0);
+            old_bind(m, m->lazy_off, m->lazy_size, 1);
+        }
         return;
     }
     const uint8_t *f = at(m, m->fix_off, m->fix_size), *end = f + m->fix_size;
