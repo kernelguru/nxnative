@@ -56,8 +56,9 @@ jobs:
     # game; the image carries it and linux/bin/xcodebuild links it when its key matches the checkout's sources. Only when no earlier run has one for these sources (prep).
     needs: prep
     if: needs.prep.outputs.need == 'true'
-    runs-on: macos-26
-    timeout-minutes: 20
+    # Intel: the arm64 macOS runners were often not assigned (capacity, 2026-12-31). The object is the same: swiftc cross-compiles for arm64-apple-ios on either host
+    runs-on: macos-26-intel
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
