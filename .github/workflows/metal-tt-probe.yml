@@ -30,14 +30,42 @@ jobs:
           print('key=' + k)
           PY
           grep -c '^key=.' "$GITHUB_OUTPUT" || echo "no key field"
+  libcxx:
+    # LLVM's libc++ (with libc++abi and libunwind linked in) as a Mach-O arm64 dylib, in place of macOS's own for machorun
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - name: Build
+        run: |
+          git clone -q --depth 1 --filter=blob:none --sparse -b llvmorg-21.1.8 https://github.com/llvm/llvm-project /tmp/llvm
+          cd /tmp/llvm && git sparse-checkout set runtimes libcxx libcxxabi libunwind cmake llvm/cmake llvm/utils/llvm-lit third-party > /dev/null
+          cmake -S runtimes -B build -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DLIBCXX_ENABLE_STATIC=OFF -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
+            -DLIBCXXABI_ENABLE_STATIC=ON -DLIBCXXABI_ENABLE_SHARED=OFF -DLIBCXXABI_USE_LLVM_UNWINDER=ON -DLIBCXXABI_INCLUDE_TESTS=OFF \
+            -DLIBUNWIND_ENABLE_STATIC=ON -DLIBUNWIND_ENABLE_SHARED=OFF -DLIBUNWIND_INCLUDE_TESTS=OFF \
+            -DLIBCXX_STATICALLY_LINK_ABI_IN_SHARED_LIBRARY=ON -DLIBCXXABI_STATICALLY_LINK_UNWINDER_IN_SHARED_LIBRARY=ON \
+            -DLIBCXXABI_STATICALLY_LINK_UNWINDER_IN_STATIC_LIBRARY=ON > /tmp/cmake.log || { tail -40 /tmp/cmake.log; exit 1; }
+          cmake --build build --target cxx -j 4 > /tmp/build.log 2>&1 || { tail -60 /tmp/build.log; exit 1; }
+          mkdir -p /tmp/out && cp build/lib/libc++.1.dylib /tmp/out/ && file /tmp/out/*; otool -L /tmp/out/libc++.1.dylib
+          nm -gU /tmp/out/libc++.1.dylib | grep -c " T \| S \| D " ; nm -gU /tmp/out/libc++.1.dylib | grep -c "__cxa_throw\|_Unwind_RaiseException"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libcxx-macho
+          path: /tmp/out/
+          retention-days: 3
   linux:
-    needs: where
+    needs: [where, libcxx]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: libcxx-macho
+          path: /tmp/libcxx
       - name: Tools
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq dmg2img liblzfse1 python3-cryptography > /dev/null
@@ -73,11 +101,12 @@ jobs:
       - name: air-tt under machorun
         run: |
           cd /tmp/mt/tc
-          echo "=== imports air-tt"; /tmp/machorun --imports bin/air-tt 2>&1 | tail -80 || true
           L=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/metal/32023/lib
-          echo "=== imports with the backend"; /tmp/machorun --lib $L/libapplegpu24-nt.dylib=lib/libapplegpu24-nt.dylib --imports bin/air-tt > imp.txt 2>&1 || true
-          grep -c MISSING imp.txt || true; grep MISSING imp.txt | head -400
-          echo "=== run"; timeout 60 /tmp/machorun bin/air-tt 2>&1 | tail -20 || true
+          C="--lib /usr/lib/libc++.1.dylib=/tmp/libcxx/libc++.1.dylib"
+          /tmp/machorun $C --lib $L/libapplegpu24-nt.dylib=lib/libapplegpu24-nt.dylib --imports bin/air-tt > imp.txt 2>&1 || true
+          echo "=== missing: $(grep -c ^MISSING imp.txt)"; grep ^MISSING imp.txt | awk '{print $3}' | sort | uniq -c
+          grep ^MISSING imp.txt | awk '{print $2}' | sed 's/^_//' | tr '\n' ' '; echo
+          echo "=== libc++ itself"; /tmp/machorun --imports /tmp/libcxx/libc++.1.dylib 2>&1 | tail -3 || true
       - name: Remove the toolchain
         if: always()
         run: rm -rf /tmp/mt
