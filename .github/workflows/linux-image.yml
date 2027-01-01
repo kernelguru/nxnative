@@ -101,8 +101,32 @@ jobs:
           path: /tmp/mac-assets/
           retention-days: 7
 
+  metal-pointer:
+    # Where Apple serves the Metal Toolchain of Xcode 27 (the one iOS 27's GPU compiler takes archives from): macos-26-intel only offers Xcode 26's (32023.883),
+    # whose pipeline archives iOS 27 refuses. The xcode-27 image runs on arm64 runners only; without this job the image keeps the Intel runner's pointer
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Metal Toolchain of Xcode 27
+        run: |
+          X=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1); echo "Xcode: $X"
+          [ -n "$X" ] && sudo xcode-select -s "$X"
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain > /tmp/dl.log 2>&1 || { tail -5 /tmp/dl.log; }
+          xcrun metal --version | head -1 || true
+          mkdir -p /tmp/metal-pointer
+          python3 linux/setup/metal_pointer.py /tmp/metal-pointer/metal-toolchain.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: metal-pointer
+          path: /tmp/metal-pointer/
+          retention-days: 7
+
   image:
-    needs: [prep, swift, mac-assets]
+    needs: [prep, swift, mac-assets, metal-pointer]
     if: ${{ !cancelled() && needs.prep.result == 'success' && (needs.swift.result == 'success' || needs.swift.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -123,8 +147,15 @@ jobs:
         with:
           name: mac-assets
           path: /tmp/mac-assets/
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: metal-pointer
+          path: /tmp/metal-pointer/
       - name: The macOS assets for metal-tt (optional)
         run: |
+          mkdir -p /tmp/mac-assets; if [ -f /tmp/metal-pointer/metal-toolchain.json ]; then cp /tmp/metal-pointer/metal-toolchain.json /tmp/mac-assets/metal-toolchain.json && echo "Metal Toolchain pointer from the Xcode 27 runner"
+          else echo "::warning::no Xcode 27 pointer: the Intel runner's (Xcode 26) toolchain, whose archives iOS 27 refuses"; fi
           if [ -f /tmp/mac-assets/libc++.1.dylib ] && [ -f /tmp/mac-assets/metal-toolchain.json ]; then
             mkdir -p linux/machorun/prebuilt && cp /tmp/mac-assets/libc++.1.dylib linux/machorun/prebuilt/ && cp /tmp/mac-assets/metal-toolchain.json linux/metal-toolchain.json
             python3 -c 'import json; j = json.load(open("linux/metal-toolchain.json")); print("Metal Toolchain", j["build"], j["size"])'

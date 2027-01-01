@@ -184,6 +184,7 @@ def install(a):
         shutil.rmtree(work, ignore_errors=True)
     v = versioned(dest)
     if not v: raise SystemExit(f'[RED] {dest} holds no usr/metal/<version>/bin/air-tt')
+    shutil.rmtree(dest.parent / 'tmp', ignore_errors=True)   # the compiler's caches (linux/libexec/mac-tool) belong to the toolchain they were made with
     (dest / 'nxn-source.json').write_text(json.dumps({'build': build, 'url': url, 'version': v.name}))
     say(f'Metal Toolchain installed: {v} ({sum(p.stat().st_size for p in v.rglob("*") if p.is_file()) / 2**30:.1f} GiB)')
     r = subprocess.run([str(nxn.LINUX / 'libexec/mac-tool/metal-tt'), '-version'], capture_output=True, text=True, timeout=1800)
