@@ -221,11 +221,14 @@ static int s_lstat(const char *path, void *to) { struct stat s; return convert(l
 
 /* What is mapped where. mach_vm_remap() shows the same memory at a second address, which Linux only does for files. So
  * memory without a file comes from one in RAM, and mappings of files are remembered with a descriptor of their own. */
-struct region { uint64_t start, size, offset; int fd, flags; };
+/* fd: one descriptor per open file (its device, inode and access mode), shared by every mapping of it and closed with the last: a compiler that maps a thousand
+   libraries of one folder keeps a thousand, not one per mapping */
+struct region { uint64_t start, size, offset; int fd, flags; uint64_t dev, ino; int mode; };
 static struct region *regions;
 static size_t region_count, region_room;
 static pthread_mutex_t region_lock = PTHREAD_MUTEX_INITIALIZER;
 static int ram = -1;
+static int pinned = -1;   /* the descriptor a new mapping takes: forget() must not close it while the mapping replaces older ones of the same file */
 static uint64_t ram_end;
 
 static void remember(struct region r) {
@@ -243,6 +246,7 @@ static void dropped(struct region r) { /* this piece isn't mapped any more */
         fallocate(ram, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, r.offset, r.size);
         return;
     }
+    if (r.fd == pinned) return;
     for (size_t i = 0; i < region_count; i++) if (regions[i].fd == r.fd) return;
     close(r.fd);
 }
@@ -252,9 +256,13 @@ static void forget(uint64_t start, uint64_t size) {
         uint64_t end = r.start + r.size, from = r.start > start ? r.start : start, to = end < start + size ? end : start + size;
         if (from >= to) continue;
         regions[i] = regions[--region_count];
-        if (from > r.start) remember((struct region){r.start, from - r.start, r.offset, r.fd, r.flags});
-        if (to < end) remember((struct region){to, end - to, r.offset + (to - r.start), r.fd, r.flags});
-        dropped((struct region){from, to - from, r.offset + (from - r.start), r.fd, r.flags});
+        struct region a = r, b = r, c = r;
+        a.size = from - r.start;
+        b.start = to; b.size = end - to; b.offset = r.offset + (to - r.start);
+        c.start = from; c.size = to - from; c.offset = r.offset + (from - r.start);
+        if (from > r.start) remember(a);
+        if (to < end) remember(b);
+        dropped(c);
     }
 }
 /* fd -1: new memory */
@@ -270,7 +278,8 @@ static void *map(uint64_t address, uint64_t length, int prot, int flags, int fd,
         if (start > room) munmap((void *)room, start - room);
         if (room + PAGE > start) munmap((void *)(start + length), room + PAGE - start);
     }
-    int own = -1;
+    int own = -1, mode = 0;
+    struct stat st = {0};
     if (fd < 0) {
         if (ram < 0 && (ram = memfd_create("memory", MFD_CLOEXEC)) < 0) die("no memory: %s", strerror(errno));
         own = ram;
@@ -278,18 +287,30 @@ static void *map(uint64_t address, uint64_t length, int prot, int flags, int fd,
         flags = MAP_SHARED | MAP_NORESERVE;
         if (ftruncate(ram, ram_end += length)) die("no memory: %s", strerror(errno));
     } else {
-        own = fd == ram ? ram : dup(fd);
-        if (own < 0) die("too many files are open");
-        fcntl(own, F_SETFD, FD_CLOEXEC);
+        if (fd == ram) own = ram;
+        else {
+            if (fstat(fd, &st)) { pthread_mutex_unlock(&region_lock); return MAP_FAILED; }
+            mode = fcntl(fd, F_GETFL) & O_ACCMODE;
+            for (size_t i = 0; i < region_count && own < 0; i++)
+                if (regions[i].fd != ram && regions[i].dev == (uint64_t)st.st_dev && regions[i].ino == (uint64_t)st.st_ino && regions[i].mode == mode) own = regions[i].fd;
+            if (own < 0) {
+                if ((own = dup(fd)) < 0) die("too many files are open (%zu mappings of files; ulimit -n)", region_count);
+                fcntl(own, F_SETFD, FD_CLOEXEC);
+            }
+        }
     }
     void *result = mmap((void *)start, length, prot, flags | MAP_FIXED, own, offset);
     int error = errno;
     if (result == MAP_FAILED) {
         if (!fixed) munmap((void *)start, length);
-        if (own != ram) close(own);
+        int shared = 0;
+        for (size_t i = 0; i < region_count; i++) if (regions[i].fd == own) shared = 1;
+        if (own != ram && !shared) close(own);
     } else {
+        pinned = own;
         forget(start, length);
-        remember((struct region){start, length, offset, own, flags});
+        pinned = -1;
+        remember((struct region){start, length, offset, own, flags, (uint64_t)st.st_dev, (uint64_t)st.st_ino, mode});
     }
     pthread_mutex_unlock(&region_lock);
     TRACE("map %llu bytes, fd %d -> %p", (unsigned long long)length, fd, result);

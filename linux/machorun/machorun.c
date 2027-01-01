@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -619,6 +620,10 @@ char **machorun_command(const char *path, char *const argv[]) {
 
 int main(int argc, char **argv, char **envp) {
     int i = 1;
+    { /* a Mac lets a program open far more files than Linux's usual soft limit of 1024 (Apple's compilers map every library they read): up to the hard limit */
+        struct rlimit l;
+        if (!getrlimit(RLIMIT_NOFILE, &l) && l.rlim_cur < l.rlim_max) { l.rlim_cur = l.rlim_max; setrlimit(RLIMIT_NOFILE, &l); }
+    }
     for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
         if (!strcmp(argv[i], "--imports")) { list_only = 1; continue; }
         if (!strcmp(argv[i], "--lib") && i + 1 < argc && strchr(argv[i + 1], '=') && image_count < MOST_IMAGES - 1) {
