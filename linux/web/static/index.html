@@ -77,7 +77,9 @@
     <div class="row"><input type="text" id="ipa_export" placeholder="copy IPAs to (folder in the container, optional)"></div>
     <div class="row"><input type="text" id="dav_url" placeholder="ipa-source WebDAV, e.g. http://10.0.0.5:8000/dav/" style="min-width:320px"><input type="password" id="dav_token" placeholder="ipa-source API token (scope upload)">
       <label><input type="checkbox" id="dav_auto"> upload every finished IPA</label></div>
-    <div class="row"><button class="b" onclick="saveSettings()">Save</button><button class="s" onclick="testDav()">Test WebDAV</button><span id="set-note" class="dim"></span></div>
+    <div class="row"><input type="text" id="gotify_url" placeholder="Gotify push messages, e.g. https://gotify.example.lan" style="min-width:320px"><input type="password" id="gotify_token" placeholder="Gotify app token">
+      <label>priority done <input type="number" id="gotify_prio_ok" min="0" max="10" style="width:4em"></label><label>failed <input type="number" id="gotify_prio_fail" min="0" max="10" style="width:4em"></label></div>
+    <div class="row"><button class="b" onclick="saveSettings()">Save</button><button class="s" onclick="testDav()">Test WebDAV</button><button class="s" onclick="testGotify()">Test Gotify</button><span id="set-note" class="dim"></span></div>
   </div>
 </section>
 
@@ -149,7 +151,8 @@ async function refresh() {
       (s.mac_metal && s.mac_metal.installed ? y(true, `Metal Toolchain for macOS ${esc(s.mac_metal.version||'')}: pipeline archive for ${'g18p'} by default`) : '<span class="dim">○ Metal Toolchain for macOS: not installed (optional; the device builds its pipelines on the first start)</span>'),
       y(Object.values(s.tools).every(Boolean), 'tools: ' + Object.entries(s.tools).map(([k,v]) => v ? k : `<b class="bad">${k}</b>`).join(', '))].join('<br>') } catch (e) { $('#st').textContent = e }
   const t = location.hash.slice(1) || 'setup';
-  if (t === 'setup') { const c = await api('/api/settings'); for (const k of ['romm_url','romm_user','ipa_export','dav_url']) $('#'+k).value = c[k];
+  if (t === 'setup') { const c = await api('/api/settings'); for (const k of ['romm_url','romm_user','ipa_export','dav_url','gotify_url','gotify_prio_ok','gotify_prio_fail']) $('#'+k).value = c[k];
+    $('#gotify_token').placeholder = c.gotify_token_set ? 'token stored (type to replace, - to clear)' : 'Gotify app token';
     $('#dav_auto').checked = !!c.dav_auto; $('#dav_token').placeholder = c.dav_token_set ? 'token stored (type to replace, - to clear)' : 'ipa-source API token (scope upload)';
     $('#romm_token').placeholder = c.romm_token_set ? 'token stored (type to replace, - to clear)' : 'client API token (rmm_…)';
     $('#set-note').textContent = c.from_env.length ? 'set in the environment: ' + c.from_env.join(', ') : '' }
@@ -166,9 +169,10 @@ async function refresh() {
     const i = await api('/api/ipas'); $('#il').innerHTML = i.map(x => `<tr><td><a href="/api/ipa/${encodeURIComponent(x.name)}">${esc(x.name)}</a></td><td class="dim">${gb(x.size)}</td>
       <td class="dim">${new Date(x.time*1000).toLocaleString()}</td><td><button class="s" data-act="sendIpa" data-n="${esc(x.name)}">→ ipa-source</button> <button class="s" data-act="delIpa" data-n="${esc(x.name)}">Delete</button></td></tr>`).join('') || '<tr><td class="dim">none yet</td></tr>' }
 }
-async function saveSettings() { const b = {}; for (const k of ['romm_url','romm_user','ipa_export','romm_token','romm_password','dav_url','dav_token']) b[k] = $('#'+k).value;
+async function saveSettings() { const b = {}; for (const k of ['romm_url','romm_user','ipa_export','romm_token','romm_password','dav_url','dav_token','gotify_url','gotify_token','gotify_prio_ok','gotify_prio_fail']) b[k] = $('#'+k).value;
   b.dav_auto = $('#dav_auto').checked;
-  await post('/api/settings', b); $('#romm_token').value = $('#romm_password').value = $('#dav_token').value = ''; $('#set-note').textContent = 'saved'; refresh() }
+  await post('/api/settings', b); $('#romm_token').value = $('#romm_password').value = $('#dav_token').value = $('#gotify_token').value = ''; $('#set-note').textContent = 'saved'; refresh() }
+async function testGotify() { $('#set-note').textContent = 'sending…'; try { const r = await post('/api/settings/test-gotify'); $('#set-note').textContent = '✓ ' + r.msg } catch (e) { $('#set-note').textContent = '✗ ' + e.message } }
 async function testDav() { $('#set-note').textContent = 'testing…'; try { const r = await post('/api/settings/test-dav'); $('#set-note').textContent = '✓ ' + r.msg } catch (e) { $('#set-note').textContent = '✗ ' + e.message } }
 async function sendIpa(n) { try { const j = await post(`/api/ipa/${encodeURIComponent(n)}/upload`); openJob(j.id); refresh() } catch (e) { alert(e.message) } }
 async function newGame() { await post('/api/games', {name: $('#newgame').value}); $('#newgame').value = ''; refresh() }

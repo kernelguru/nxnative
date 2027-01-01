@@ -39,3 +39,6 @@ services:
       - IPA_SOURCE_DAV_URL=
       - IPA_SOURCE_TOKEN=
       - IPA_SOURCE_AUTO=
+      # Gotify (gotify.net): a push message when a build finishes, fails or is stopped: the server's address and an application token. Also settable in the web interface.
+      - GOTIFY_URL=
+      - GOTIFY_TOKEN=

@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 HERE = Path(__file__).resolve().parent
 LINUX = HERE.parent; REPO = LINUX.parent
 sys.path.insert(0, str(LINUX / 'lib')); sys.path.insert(0, str(LINUX / 'setup')); sys.path.insert(0, str(HERE))
-import nxn, setup as nxsetup, romm as rommlib, davupload, names
+import nxn, setup as nxsetup, romm as rommlib, davupload, names, gotify
 
 DATA = Path(os.environ.get('NXN_DATA', '/data'))
 GAMES, BUILDS, IPA, KEYS, UPLOADS = DATA / 'games', DATA / 'builds', DATA / 'ipa', DATA / 'keys', DATA / 'uploads'
@@ -53,7 +53,8 @@ def settings():
     try: s = json.loads(SETTINGS.read_text())
     except (OSError, ValueError): s = {}
     for k, env in (('romm_url', 'ROMM_URL'), ('romm_token', 'ROMM_TOKEN'), ('romm_user', 'ROMM_USER'), ('romm_password', 'ROMM_PASSWORD'), ('ipa_export', 'NXN_IPA_EXPORT'),
-                   ('dav_url', 'IPA_SOURCE_DAV_URL'), ('dav_token', 'IPA_SOURCE_TOKEN'), ('dav_auto', 'IPA_SOURCE_AUTO')):
+                   ('dav_url', 'IPA_SOURCE_DAV_URL'), ('dav_token', 'IPA_SOURCE_TOKEN'), ('dav_auto', 'IPA_SOURCE_AUTO'),
+                   ('gotify_url', 'GOTIFY_URL'), ('gotify_token', 'GOTIFY_TOKEN')):
         if os.environ.get(env): s[k] = os.environ[env]
     return s
 
@@ -66,6 +67,7 @@ class Job:
         self.dir = BUILDS / self.id; self.dir.mkdir(parents=True)
         self.state, self.started, self.ended, self.result, self.error = 'queued', None, None, None, None
         self.proc, self.stop_asked, self.stage, self.lock = None, False, None, threading.Lock()
+        self.last_red = None   # the last [RED] line: a failed build's reason in its push message (gotify.py)
         self.save()
 
     def info(self):
@@ -78,6 +80,7 @@ class Job:
         if isinstance(obj, str): obj = {'ev': 'line', 'msg': obj}
         obj.setdefault('t', time.time())
         ev = obj.get('ev')
+        if isinstance(obj.get('msg'), str) and '[RED]' in obj['msg']: self.last_red = obj['msg'].strip()
         if ev == 'stage': self.stage = {k: v for k, v in obj.items() if k != 't'}
         elif ev in ('progress', 'step'): self.stage = {**(self.stage or {}), **{k: v for k, v in obj.items() if k not in ('t', 'ev')}}
         with self.lock, open(self.dir / 'log.jsonl', 'a') as f: f.write(json.dumps(obj, ensure_ascii=False) + '\n')
@@ -137,6 +140,23 @@ class Queue:
                 job.state, job.error = ('stopped' if job.stop_asked else 'failed'), str(e)
                 job.log({'ev': 'error', 'msg': str(e)})
             job.ended = time.time(); job.save()
+            notify(job)
+
+
+def notify(job):
+    """A push message through Gotify when a build ends (done, failed, stopped); a message that cannot be sent is a line in the job's log and the container's"""
+    try:
+        st = settings()
+        if not gotify.configured(st): return
+        m = gotify.build_message(job)
+        if not m: return
+        title, text, key, default = m
+        gotify.send(st, title, text, gotify.prio(st, key, default) if key else default)
+        job.log(f'push message sent (Gotify): {title}')
+    except Exception as e:
+        print(f'gotify: {job.id}: {e}', flush=True)
+        try: job.log(f'[RED] push message not sent (Gotify): {e}')
+        except OSError: pass
 
 
 QUEUE = Queue()
@@ -290,7 +310,10 @@ def get_settings():
     return {'romm_url': s.get('romm_url', ''), 'romm_user': s.get('romm_user', ''), 'romm_token_set': bool(s.get('romm_token')),
             'romm_password_set': bool(s.get('romm_password')), 'ipa_export': s.get('ipa_export', ''),
             'dav_url': s.get('dav_url', ''), 'dav_token_set': bool(s.get('dav_token')), 'dav_auto': dav_auto(s),
-            'from_env': [k for k in ('ROMM_URL', 'ROMM_TOKEN', 'ROMM_USER', 'ROMM_PASSWORD', 'NXN_IPA_EXPORT', 'IPA_SOURCE_DAV_URL', 'IPA_SOURCE_TOKEN', 'IPA_SOURCE_AUTO')
+            'gotify_url': s.get('gotify_url', ''), 'gotify_token_set': bool(s.get('gotify_token')),
+            'gotify_prio_ok': gotify.prio(s, 'gotify_prio_ok', gotify.DEFAULT_OK), 'gotify_prio_fail': gotify.prio(s, 'gotify_prio_fail', gotify.DEFAULT_FAIL),
+            'from_env': [k for k in ('ROMM_URL', 'ROMM_TOKEN', 'ROMM_USER', 'ROMM_PASSWORD', 'NXN_IPA_EXPORT', 'IPA_SOURCE_DAV_URL', 'IPA_SOURCE_TOKEN', 'IPA_SOURCE_AUTO',
+                                          'GOTIFY_URL', 'GOTIFY_TOKEN')
                          if os.environ.get(k)]}
 
 
@@ -299,10 +322,12 @@ async def set_settings(request: Request):
     body = await request.json()
     try: s = json.loads(SETTINGS.read_text())
     except (OSError, ValueError): s = {}
-    for k in ('romm_url', 'romm_user', 'ipa_export', 'dav_url'):
+    for k in ('romm_url', 'romm_user', 'ipa_export', 'dav_url', 'gotify_url'):
         if k in body: s[k] = (body[k] or '').strip()
     if 'dav_auto' in body: s['dav_auto'] = bool(body['dav_auto'])
-    for k in ('romm_token', 'romm_password', 'dav_token'):   # write-only: empty keeps the stored value, '-' clears it
+    for k, d in (('gotify_prio_ok', gotify.DEFAULT_OK), ('gotify_prio_fail', gotify.DEFAULT_FAIL)):
+        if k in body: s[k] = gotify.prio(body, k, d)
+    for k in ('romm_token', 'romm_password', 'dav_token', 'gotify_token'):   # write-only: empty keeps the stored value, '-' clears it
         if body.get(k) == '-': s.pop(k, None)
         elif body.get(k): s[k] = body[k]
     SETTINGS.write_text(json.dumps(s, indent=1)); os.chmod(SETTINGS, 0o600)
@@ -376,8 +401,11 @@ async def start_build(request: Request):
             try: Path(exp).mkdir(parents=True, exist_ok=True); shutil.copy2(out, Path(exp) / out.name); job.log(f'copied to {exp}/{out.name}')
             except OSError as e: job.log(f'[RED] copy to {exp} failed: {e}')
         if st.get('dav_url') and dav_auto(st):
-            try: dav_send(job, out, st)
-            except davupload.DavError as e: job.log(f'[RED] {e}: the IPA stays here; "→ ipa-source" in the IPA list sends it again')
+            try: dav_send(job, out, st); job.meta['dav'] = 'uploaded'
+            except davupload.DavError as e:
+                job.meta['dav'] = f'upload failed: {e}'
+                job.log(f'[RED] {e}: the IPA stays here; "→ ipa-source" in the IPA list sends it again')
+                job.last_red = None   # the build itself succeeded
         return {'ipa': out.name, 'size': out.stat().st_size}
     return QUEUE.add(Job('build', f'IPA: {name}', run, {'game': name, 'options': o, 'ipa': out.name})).info()
 
@@ -431,6 +459,14 @@ def dav_send(job, path, st):
     target = davupload.upload(st['dav_url'], path, st.get('dav_token', ''), progress=progress, stop=lambda: job.stop_asked)
     job.log(f'uploaded {path.name} ({path.stat().st_size / 2**30:.2f} GB) to {target} in {time.time() - t:.0f} s')
     return target
+
+
+@app.post('/api/settings/test-gotify')
+def test_gotify():
+    st = settings()
+    try: url = gotify.send(st, 'nxnative', 'test message from the Linux builder', gotify.prio(st, 'gotify_prio_ok', gotify.DEFAULT_OK))
+    except gotify.GotifyError as e: raise HTTPException(400, str(e))
+    return {'ok': True, 'msg': f'sent to {url}'}
 
 
 @app.post('/api/settings/test-dav')
