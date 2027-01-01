@@ -118,7 +118,11 @@
 </section>
 </main>
 <script>
-const $ = s => document.querySelector(s), esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const $ = s => document.querySelector(s), esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Buttons name what they act on in data attributes, never inside an onclick's JavaScript: a name with ' (Bowser's Fury) or & stays a name
+document.addEventListener('click', e => { const b = e.target.closest('[data-act]'); if (!b) return; const d = b.dataset;
+  ({delFile: () => delFile(d.g, d.f), delGame: () => delGame(d.g, d.work === '1'), buildOf: () => buildOf(d.g), delIpa: () => delIpa(d.n), sendIpa: () => sendIpa(d.n)})[d.act]?.() });
+async function tryOr(f) { try { await f() } catch (e) { alert(e.message) } refresh() }
 const gb = n => n == null ? '' : n >= 2**30 ? (n/2**30).toFixed(2)+' GB' : (n/2**20).toFixed(1)+' MB';
 async function api(path, opt={}) { const r = await fetch(path, opt); const t = await r.text(); let j; try { j = JSON.parse(t) } catch { j = t }
   if (!r.ok) throw new Error((j && j.detail) || t || r.status); return j }
@@ -151,16 +155,16 @@ async function refresh() {
     $('#set-note').textContent = c.from_env.length ? 'set in the environment: ' + c.from_env.join(', ') : '' }
   if (t === 'games' || t === 'builds') { const g = await api('/api/games');
     $('#gl').innerHTML = g.map(x => `<tr><td><b>${esc(x.name)}</b><br><span class="dim">${gb(x.size)}${x.build_folders.length ? ' · build folder kept' : ''}</span></td>
-      <td>${x.files.map(f => `${esc(f.name)} <span class="dim">${gb(f.size)}</span> <button class="s" onclick="delFile('${esc(x.name)}','${esc(f.name)}')">✕</button>`).join('<br>') || '<span class="dim">empty</span>'}
+      <td>${x.files.map(f => `${esc(f.name)} <span class="dim">${gb(f.size)}</span> <button class="s" data-act="delFile" data-g="${esc(x.name)}" data-f="${esc(f.name)}">✕</button>`).join('<br>') || '<span class="dim">empty</span>'}
       <div class="up" id="gu-${esc(x.name)}"></div></td>
       <td><label class="s" style="border:1px solid var(--line);border-radius:7px;padding:5px 10px;cursor:pointer">Add files<input type="file" multiple accept=".nsp,.nsz,.xci,.xcz,.nup" onchange="addFiles('${esc(x.name)}', this)"></label>
-      <button class="s" onclick="buildOf('${esc(x.name)}')">Build</button> <button class="s" onclick="delGame('${esc(x.name)}', true)">Clear build folder</button> <button class="s" onclick="delGame('${esc(x.name)}')">Delete</button></td></tr>`).join('');
+      <button class="s" data-act="buildOf" data-g="${esc(x.name)}">Build</button> <button class="s" data-act="delGame" data-work="1" data-g="${esc(x.name)}">Clear build folder</button> <button class="s" data-act="delGame" data-g="${esc(x.name)}">Delete</button></td></tr>`).join('');
     const sel = $('#b_game'), cur = sel.value; sel.innerHTML = g.map(x => `<option>${esc(x.name)}</option>`).join(''); if (cur) sel.value = cur }
   if (t === 'builds') { const j = await api('/api/jobs');
     $('#jl').innerHTML = j.map(x => `<tr onclick="openJob('${x.id}')" style="cursor:pointer"><td>${esc(x.title)}</td><td><span class="pill ${x.state==='done'?'ok':x.state==='failed'?'bad':x.state==='running'?'warn':''}">${x.state}</span></td>
       <td class="dim">${x.stage ? esc(x.stage.name||'') : ''} ${x.error ? '<span class="bad">'+esc(x.error)+'</span>' : ''}</td><td class="dim">${x.id}</td></tr>`).join('') || '<tr><td class="dim">no jobs yet</td></tr>';
     const i = await api('/api/ipas'); $('#il').innerHTML = i.map(x => `<tr><td><a href="/api/ipa/${encodeURIComponent(x.name)}">${esc(x.name)}</a></td><td class="dim">${gb(x.size)}</td>
-      <td class="dim">${new Date(x.time*1000).toLocaleString()}</td><td><button class="s" onclick="sendIpa('${esc(x.name)}')">→ ipa-source</button> <button class="s" onclick="delIpa('${esc(x.name)}')">Delete</button></td></tr>`).join('') || '<tr><td class="dim">none yet</td></tr>' }
+      <td class="dim">${new Date(x.time*1000).toLocaleString()}</td><td><button class="s" data-act="sendIpa" data-n="${esc(x.name)}">→ ipa-source</button> <button class="s" data-act="delIpa" data-n="${esc(x.name)}">Delete</button></td></tr>`).join('') || '<tr><td class="dim">none yet</td></tr>' }
 }
 async function saveSettings() { const b = {}; for (const k of ['romm_url','romm_user','ipa_export','romm_token','romm_password','dav_url','dav_token']) b[k] = $('#'+k).value;
   b.dav_auto = $('#dav_auto').checked;
@@ -169,9 +173,9 @@ async function testDav() { $('#set-note').textContent = 'testing…'; try { cons
 async function sendIpa(n) { try { const j = await post(`/api/ipa/${encodeURIComponent(n)}/upload`); openJob(j.id); refresh() } catch (e) { alert(e.message) } }
 async function newGame() { await post('/api/games', {name: $('#newgame').value}); $('#newgame').value = ''; refresh() }
 async function addFiles(g, inp) { const el = document.getElementById('gu-'+g); for (const f of inp.files) { try { await upload(`/api/games/${encodeURIComponent(g)}/files/${encodeURIComponent(f.name)}`, f, el) } catch {} } refresh() }
-async function delFile(g, f) { if (confirm(`Delete ${f}?`)) { await api(`/api/games/${encodeURIComponent(g)}/files/${encodeURIComponent(f)}`, {method:'DELETE'}); refresh() } }
-async function delGame(g, work) { if (confirm(work ? `Delete the build folder of ${g} (extracted files, shader cache)?` : `Delete ${g} with all its files?`)) { await api(`/api/games/${encodeURIComponent(g)}${work?'?work_only=true':''}`, {method:'DELETE'}); refresh() } }
-async function delIpa(n) { if (confirm(`Delete ${n}?`)) { await api(`/api/ipa/${encodeURIComponent(n)}`, {method:'DELETE'}); refresh() } }
+async function delFile(g, f) { if (confirm(`Delete ${f}?`)) await tryOr(() => api(`/api/games/${encodeURIComponent(g)}/files/${encodeURIComponent(f)}`, {method:'DELETE'})) }
+async function delGame(g, work) { if (confirm(work ? `Delete the build folder of ${g} (extracted files, shader cache)?` : `Delete ${g} with all its files?`)) await tryOr(() => api(`/api/games/${encodeURIComponent(g)}${work?'?work_only=true':''}`, {method:'DELETE'})) }
+async function delIpa(n) { if (confirm(`Delete ${n}?`)) await tryOr(() => api(`/api/ipa/${encodeURIComponent(n)}`, {method:'DELETE'})) }
 function buildOf(g) { tab('builds'); setTimeout(() => $('#b_game').value = g, 300) }
 
 let picked = new Map();

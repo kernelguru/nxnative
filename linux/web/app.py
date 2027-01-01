@@ -242,20 +242,38 @@ async def upload_game_file(name: str, filename: str, request: Request):
     return {'ok': True}
 
 
+def busy(game):
+    """A build of this game that is queued or running: its folder is in use"""
+    for j in list(QUEUE.jobs.values()):
+        if j.kind == 'build' and j.state in ('queued', 'running') and game_folder((j.meta or {}).get('game', '')) == game.name:
+            raise HTTPException(409, f'{game.name} is being built ({j.id}): stop that build first')
+
+
+def remove(path, what):
+    """Delete a file or folder, logged; an error goes back to the page as its reason"""
+    try:
+        shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+    except OSError as e:
+        print(f'delete {what}: {path}: {e}', flush=True)
+        raise HTTPException(500, f'cannot delete {path.name}: {e.strerror or e}')
+    print(f'deleted {what}: {path}', flush=True)
+
+
 @app.delete('/api/games/{name}/files/{filename}')
 def delete_game_file(name: str, filename: str):
-    f = game_dir(name) / safe_name(filename, 'file name')
-    if not f.is_file(): raise HTTPException(404)
-    f.unlink(); return {'ok': True}
+    d = game_dir(name); f = d / safe_name(filename, 'file name')
+    if not f.is_file(): raise HTTPException(404, f'{filename} is not in {d.name}')
+    busy(d); remove(f, 'game file'); return {'ok': True}
 
 
 @app.delete('/api/games/{name}')
 def delete_game(name: str, work_only: bool = False):
     d = game_dir(name)
-    if not d.is_dir(): raise HTTPException(404)
+    if not d.is_dir(): raise HTTPException(404, f'no game folder {d.name}')
+    busy(d)
     if work_only:
-        for w in d.glob('*_build'): shutil.rmtree(w, ignore_errors=True)
-    else: shutil.rmtree(d)
+        for w in d.glob('*_build'): remove(w, 'build folder')
+    else: remove(d, 'game')
     return {'ok': True}
 
 
@@ -444,8 +462,8 @@ def get_ipa(filename: str):
 @app.delete('/api/ipa/{filename}')
 def delete_ipa(filename: str):
     f = IPA / safe_name(filename, 'file name')
-    if not f.is_file(): raise HTTPException(404)
-    f.unlink(); return {'ok': True}
+    if not f.is_file(): raise HTTPException(404, f'no IPA {filename}')
+    remove(f, 'IPA'); return {'ok': True}
 
 
 @app.get('/api/ipas')
